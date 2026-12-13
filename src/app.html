@@ -616,7 +616,9 @@ async function buildReport(from, to) {
   const mHead = admin
     ? ['วันที่', 'เวลาบันทึก', 'ประเภท', 'รหัสตะกร้า', 'ชื่อตะกร้า', 'จำนวน (ใบ)', 'คลังกลาง (+/−)', 'สต็อคแผนก (+/−)', 'แผนก', 'ผู้รับปลายทาง', 'แหล่งที่มา', 'เลขใบจอง', 'หมายเหตุ', 'ผู้บันทึก']
     : ['วันที่', 'เวลาบันทึก', 'ประเภท', 'รหัสตะกร้า', 'ชื่อตะกร้า', 'จำนวน (ใบ)', 'สต็อคแผนก (+/−)', 'ผู้รับปลายทาง', 'เลขใบจอง', 'หมายเหตุ', 'ผู้บันทึก'];
-  const mRows = moves.map((m) => {
+  // the database already limits a department to its own receipts and issues; filter again here too
+  const mine = admin ? moves : moves.filter((m) => m.department_id === u.departmentId && (m.type === 'approve_issue' || m.type === 'dept_issue'));
+  const mRows = mine.map((m) => {
     const k = basket(m.basket_id);
     const central = { receive: m.qty, approve_issue: -m.qty, adjust_out: -m.qty }[m.type] ?? null;
     const dept = { approve_issue: m.qty, dept_issue: -m.qty }[m.type] ?? null;
