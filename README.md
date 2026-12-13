@@ -3,6 +3,8 @@
 ระบบจองและบริหารสต็อคตะกร้าระหว่างแผนกผู้ใช้ตะกร้า (เช่น เชื่อม 2/1, 2/2, 3/1 บน) กับแผนกบริหารตะกร้า (Admin)
 ตาม PRD v0.1 (13 ธ.ค. 2026)
 
+**เว็บใช้งาน:** https://basket-management-system.vercel.app
+
 - **หน้าเว็บ:** เว็บ static บน Vercel (build อัตโนมัติทุกครั้งที่ push ขึ้น `main`) ใช้ได้ทั้งมือถือและคอม
 - **ข้อมูลและกติกา:** Supabase (PostgreSQL + Auth) โปรเจกต์ `basket-management-system` region สิงคโปร์
 
