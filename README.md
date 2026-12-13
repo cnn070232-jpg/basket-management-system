@@ -3,13 +3,13 @@
 ระบบจองและบริหารสต็อคตะกร้าระหว่างแผนกผู้ใช้ตะกร้า (เช่น เชื่อม 2/1, 2/2, 3/1 บน) กับแผนกบริหารตะกร้า (Admin)
 ตาม PRD v0.1 (13 ธ.ค. 2026)
 
-- **หน้าเว็บ:** ไฟล์ static บน GitHub Pages (`index.html`) ใช้ได้ทั้งมือถือและคอม
+- **หน้าเว็บ:** เว็บ static บน Vercel (build อัตโนมัติทุกครั้งที่ push ขึ้น `main`) ใช้ได้ทั้งมือถือและคอม
 - **ข้อมูลและกติกา:** Supabase (PostgreSQL + Auth) โปรเจกต์ `basket-management-system` region สิงคโปร์
 
 ## สถาปัตยกรรม
 
 ```
-เบราว์เซอร์ (GitHub Pages)
+เบราว์เซอร์ (Vercel)
   │  เข้าสู่ระบบด้วยอีเมล/รหัสผ่าน (Supabase Auth)
   │  อ่านข้อมูล → ตาราง (RLS กรองให้เห็นเฉพาะที่มีสิทธิ์)
   │  บันทึกข้อมูล → เรียกฟังก์ชันกติกา (rpc) เท่านั้น
@@ -53,16 +53,17 @@ Supabase
 
 ## แก้ไขหน้าเว็บ
 
-แก้ไฟล์ใน `src/` แล้ว build ใหม่ เสร็จแล้ว commit `index.html` ขึ้น GitHub
+แก้ไฟล์ใน `src/` แล้ว push ขึ้น `main` Vercel จะ build และอัปเดตเว็บให้อัตโนมัติ ถ้าจะลองบนเครื่องก่อน:
 
 ```bash
 npm install
-npm run build        # สร้าง index.html จาก src/app.html + Tailwind + ฟอนต์
+npm run build        # สร้าง dist/ (index.html + config.js + supabase-js) แล้วเปิด dist/index.html
 ```
 
 | ไฟล์ | หน้าที่ |
 | --- | --- |
 | `src/app.html` | หน้าจอทั้งหมดและการเรียก Supabase |
+| `vercel.json`, `build.mjs` | ตั้งค่า build บน Vercel (ส่งออกเฉพาะ `dist/`) |
 | `config.js` | URL และ publishable key ของโปรเจกต์ Supabase (เปิดเผยได้) |
 | `supabase/migrations/` | ตาราง, RLS, ฟังก์ชันกติกา |
 | `supabase/functions/admin-users/` | edge function สร้างบัญชี / ตั้งรหัสผ่าน |
