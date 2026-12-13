@@ -23,6 +23,8 @@
 <div id="busy" class="hidden fixed top-0 inset-x-0 h-1 bg-light-primary animate-pulse z-[60]"></div>
 <div id="app"></div>
 <script src="vendor/supabase-js-2.120.0.js"></script>
+<script src="vendor/fflate-0.8.4.js"></script>
+<script src="xlsx.js"></script>
 <script src="config.js"></script>
 <script>
 'use strict';
@@ -243,6 +245,7 @@ function adminShell(u, body) {
         <button type="button" data-act="logout" aria-label="ออกจากระบบ" class="lg:hidden w-10 h-10 rounded inline-flex items-center justify-center text-light-on-surface-variant hover:bg-light-surface-container-low">${icon('logout')}</button></div>
       <nav aria-label="เมนู Admin" class="flex lg:flex-col gap-gutter-xs px-gutter-md pb-gutter-sm lg:pb-0 overflow-x-auto">
         ${nav.map(([h, l, i]) => { const a = route() === h; return `<a href="#${h}" ${a ? 'aria-current="page"' : ''} class="shrink-0 flex items-center gap-gutter-sm min-h-[44px] px-gutter-md rounded font-label text-label-lg ${a ? 'bg-light-secondary-container text-light-on-secondary-container' : 'text-light-on-surface-variant hover:bg-light-surface-container-low hover:text-light-on-surface'}">${icon(i, 'text-[20px]', a)}<span class="flex-1 whitespace-nowrap">${l}</span>${h === '/admin/approvals' && pending ? `<span class="inline-flex items-center justify-center min-w-[22px] h-[22px] px-gutter-xs rounded-full bg-light-primary text-light-on-primary font-label text-label-sm">${pending}</span>` : ''}</a>`; }).join('')}
+        <button type="button" data-act="export-open" class="shrink-0 flex items-center gap-gutter-sm min-h-[44px] px-gutter-md rounded font-label text-label-lg text-light-on-surface-variant hover:bg-light-surface-container-low hover:text-light-on-surface lg:mt-gutter-sm lg:border-t lg:border-light-outline-variant lg:rounded-none lg:pt-gutter-sm">${icon('download')}<span class="whitespace-nowrap">ดาวน์โหลด Excel</span></button>
       </nav>
       <div class="hidden lg:flex mt-auto mx-gutter-lg py-gutter-lg border-t border-light-outline-variant items-center gap-gutter-sm">
         <span class="w-8 h-8 rounded-full bg-light-primary-container text-light-on-primary-container inline-flex items-center justify-center font-label text-label-md">${esc(u.fullName.slice(0, 1))}</span>
@@ -350,7 +353,7 @@ function pDeptStock(u) {
   const stock = deptStock(u.departmentId), held = stock.filter((s) => s.onHand > 0), total = held.reduce((a, s) => a + s.onHand, 0);
   const moves = db.movements.filter((m) => m.departmentId === u.departmentId && (m.type === 'approve_issue' || m.type === 'dept_issue')).sort((a, b) => b.createdAt - a.createdAt || b.id - a.id).slice(0, 30);
   const box = (l, v) => `<div class="border border-light-outline-variant rounded bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-xs"><span class="font-body text-body-sm text-light-on-surface-variant">${l}</span><span class="font-headline text-headline-md text-light-primary">${v}</span></div>`;
-  return `${pageHead('สต็อคของแผนก', `<span class="font-body text-body-sm text-light-on-surface-variant shrink-0">${esc(byId(db.departments, u.departmentId).name)} เท่านั้น</span>`, '', `<div class="grid grid-cols-2 gap-gutter-sm">${box('ตะกร้าที่ถืออยู่รวม', `${total} ใบ`)}${box('จำนวนรหัสตะกร้า', `${held.length} รหัส`)}</div>`)}
+  return `${pageHead('สต็อคของแผนก', `<button type="button" data-act="export-open" class="${btn.outline} shrink-0">${icon('download', 'text-[18px]')}Excel</button>`, '', `<div class="grid grid-cols-2 gap-gutter-sm">${box('ตะกร้าที่ถืออยู่รวม', `${total} ใบ`)}${box('จำนวนรหัสตะกร้า', `${held.length} รหัส`)}</div>`)}
     <main class="flex-1 px-page-margin py-gutter-lg pb-gutter-xl flex flex-col gap-gutter-lg">
       ${section('ยอดคงเหลือปัจจุบัน', '<a href="#/dept/issue" class="font-label text-label-md text-light-primary">บันทึกจ่ายออก</a>')}
       ${stock.length ? `<div class="flex flex-col gap-gutter-md">${stock.map((s) => `<article class="${card} p-gutter-lg flex items-center justify-between gap-gutter-md ${s.onHand ? '' : 'opacity-70'}">
@@ -566,6 +569,138 @@ function modalResult(r, okText) {
 /** show an error inside the open dialog without rebuilding it (keeps what was typed) */
 function showModalError(msg) { const box = document.getElementById('m-error'); if (box) box.innerHTML = banner('error', '', msg, false); }
 const val = (id) => document.getElementById(id)?.value ?? '';
+// ---------------------------------------------------------------- Excel export (3 sheets)
+// Reads straight from Supabase for the chosen dates, so it is not limited to what the screens
+// have loaded. Row-level security decides what each person gets: a department only its own data.
+const MOVE_LABEL = { receive: 'รับเข้าคลังกลาง', approve_issue: 'อนุมัติจ่ายให้แผนก', dept_issue: 'แผนกจ่ายออก', adjust_out: 'จ่ายออก (หาย/เสีย)' };
+const MOVE_LABEL_DEPT = { approve_issue: 'รับจาก Admin', dept_issue: 'จ่ายออก' };
+const bkkTime = (t) => (t ? new Intl.DateTimeFormat('sv-SE', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(t)) : '');
+const firstOfMonth = () => today().slice(0, 8) + '01';
+
+async function fetchAll(build) {
+  const out = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await build().range(from, from + 999);
+    if (error) throw error;
+    out.push(...data);
+    if (data.length < 1000) return out;
+  }
+}
+
+async function buildReport(from, to) {
+  const u = me(), admin = u.role === 'admin';
+  const uname = (id) => byId(db.users, id)?.fullName ?? '';
+  const dname = (id) => byId(db.departments, id)?.name ?? '';
+  const basket = (id) => byId(db.baskets, id) ?? { code: '', name: '' };
+  const fromTs = `${from}T00:00:00+07:00`, toTs = `${addDays(to, 1)}T00:00:00+07:00`;
+
+  const [moves, books, balRes, dsRes] = await Promise.all([
+    fetchAll(() => sb.from('movements').select('*').gte('movement_date', from).lte('movement_date', to).order('created_at').order('id')),
+    fetchAll(() => sb.from('bookings').select('*, booking_lines(basket_id, qty)').gte('created_at', fromTs).lt('created_at', toTs).order('created_at')),
+    sb.rpc('basket_balances'), sb.rpc('dept_stock'),
+  ]);
+  if (balRes.error) throw balRes.error;
+  if (dsRes.error) throw dsRes.error;
+
+  // booking numbers for movements whose booking was made before the chosen dates
+  const noById = new Map(books.map((b) => [b.id, b.booking_no]));
+  db.bookings.forEach((b) => noById.set(b.id, b.no));
+  const missing = [...new Set(moves.map((m) => m.booking_id).filter((id) => id && !noById.has(id)))];
+  for (let i = 0; i < missing.length; i += 200) {
+    const { data, error } = await sb.from('bookings').select('id, booking_no').in('id', missing.slice(i, i + 200));
+    if (error) throw error;
+    data.forEach((b) => noById.set(b.id, b.booking_no));
+  }
+
+  // sheet 1: movements
+  const mHead = admin
+    ? ['วันที่', 'เวลาบันทึก', 'ประเภท', 'รหัสตะกร้า', 'ชื่อตะกร้า', 'จำนวน (ใบ)', 'คลังกลาง (+/−)', 'สต็อคแผนก (+/−)', 'แผนก', 'ผู้รับปลายทาง', 'แหล่งที่มา', 'เลขใบจอง', 'หมายเหตุ', 'ผู้บันทึก']
+    : ['วันที่', 'เวลาบันทึก', 'ประเภท', 'รหัสตะกร้า', 'ชื่อตะกร้า', 'จำนวน (ใบ)', 'สต็อคแผนก (+/−)', 'ผู้รับปลายทาง', 'เลขใบจอง', 'หมายเหตุ', 'ผู้บันทึก'];
+  const mRows = moves.map((m) => {
+    const k = basket(m.basket_id);
+    const central = { receive: m.qty, approve_issue: -m.qty, adjust_out: -m.qty }[m.type] ?? null;
+    const dept = { approve_issue: m.qty, dept_issue: -m.qty }[m.type] ?? null;
+    const rec = byId(db.recipients, m.recipient_id)?.name ?? '';
+    const no = m.booking_id ? noById.get(m.booking_id) ?? '' : '';
+    return admin
+      ? [m.movement_date, bkkTime(m.created_at), MOVE_LABEL[m.type], k.code, k.name, m.qty, central, dept, dname(m.department_id), rec, SOURCE[m.source] ?? '', no, m.note ?? '', uname(m.created_by)]
+      : [m.movement_date, bkkTime(m.created_at), MOVE_LABEL_DEPT[m.type] ?? m.type, k.code, k.name, m.qty, dept, rec, no, m.note ?? '', uname(m.created_by)];
+  });
+
+  // sheet 2: bookings, one row per basket line
+  const bHead = ['เลขใบจอง', 'แผนก', 'วันเวลาที่จอง', 'วันที่ต้องการใช้', 'สถานะ', 'รหัสตะกร้า', 'ชื่อตะกร้า', 'จำนวน (ใบ)', 'ผู้จอง', 'หมายเหตุ', 'ผู้อนุมัติ/ปฏิเสธ', 'วันเวลาอนุมัติ/ปฏิเสธ', 'เหตุผลที่ปฏิเสธ', 'ผู้ยกเลิก', 'วันเวลายกเลิก'];
+  const bRows = [];
+  for (const b of books) {
+    const lines = [...b.booking_lines].sort((x, y) => basket(x.basket_id).code.localeCompare(basket(y.basket_id).code));
+    for (const l of lines) {
+      const k = basket(l.basket_id);
+      bRows.push([b.booking_no, dname(b.department_id), bkkTime(b.created_at), b.need_date, STATUS[b.status][0], k.code, k.name, l.qty,
+        uname(b.created_by), b.note ?? '', uname(b.decided_by), bkkTime(b.decided_at), b.reject_reason ?? '', uname(b.cancelled_by), bkkTime(b.cancelled_at)]);
+    }
+  }
+
+  // sheet 3: stock right now
+  const stamp = bkkTime(Date.now());
+  let sHead, sRows;
+  if (admin) {
+    const depts = db.departments.filter((d) => d.active || dsRes.data.some((r) => r.department_id === d.id && r.on_hand));
+    sHead = ['รหัสตะกร้า', 'ชื่อตะกร้า', 'สถานะ', 'คงเหลือจริงคลังกลาง', 'จองรออนุมัติ', 'ว่างให้จอง', 'อยู่ที่แผนกรวม', ...depts.map((d) => `แผนก ${d.name}`)];
+    sRows = balRes.data.map((b) => [b.code, b.name, b.active ? 'ใช้งาน' : 'ปิดใช้งาน', b.on_hand, b.reserved, b.available, b.at_departments,
+      ...depts.map((d) => dsRes.data.find((r) => r.department_id === d.id && r.basket_id === b.basket_id)?.on_hand ?? 0)]);
+  } else {
+    sHead = ['รหัสตะกร้า', 'ชื่อตะกร้า', 'คงเหลือในแผนก', 'รับจาก Admin รวม', 'จ่ายออกรวม', 'ว่างให้จองที่คลังกลาง'];
+    sRows = balRes.data.filter((b) => b.active || dsRes.data.some((r) => r.basket_id === b.basket_id)).map((b) => {
+      const r = dsRes.data.find((x) => x.basket_id === b.basket_id);
+      return [b.code, b.name, r?.on_hand ?? 0, r?.received ?? 0, r?.issued ?? 0, Math.max(0, b.available)];
+    });
+  }
+  sRows.push([], [`ข้อมูล ณ ${stamp} (เวลาไทย)`]);
+
+  return {
+    sheets: [
+      { name: 'รายการรับ–จ่าย', rows: [mHead, ...mRows] },
+      { name: 'ใบจอง', rows: [bHead, ...bRows] },
+      { name: 'สต็อคคงเหลือ', rows: [sHead, ...sRows] },
+    ],
+    counts: { moves: mRows.length, bookings: books.length },
+    scope: admin ? 'ทุกแผนก' : dname(u.departmentId),
+  };
+}
+
+function exportModal() {
+  ui.modalError = null;
+  const scope = me().role === 'admin' ? 'ทุกแผนก' : `เฉพาะแผนก ${esc(byId(db.departments, me().departmentId)?.name)}`;
+  openModal(() => modal('ดาวน์โหลด Excel', `${modalErr()}
+    <p class="font-body text-body-md text-light-on-surface-variant">ไฟล์ .xlsx มี 3 ชีต: รายการรับ–จ่าย, ใบจอง (ตามวันที่จอง) และสต็อคคงเหลือ ณ ตอนนี้ — ${scope}</p>
+    <div class="grid grid-cols-2 gap-gutter-md">
+      ${field('ตั้งแต่วันที่', true, `<input id="m-from" type="date" value="${firstOfMonth()}" max="${today()}" class="${input}">`)}
+      ${field('ถึงวันที่', true, `<input id="m-to" type="date" value="${today()}" max="${today()}" class="${input}">`)}
+    </div>`,
+    `<button type="button" data-act="modal-close" class="${btn.outline}">ยกเลิก</button><button type="button" data-act="export-run" class="${btn.primary}">${icon('download')}ดาวน์โหลด Excel</button>`));
+}
+
+async function runExport() {
+  const from = val('m-from'), to = val('m-to');
+  if (!from || !to) return showModalError('กรุณาระบุช่วงวันที่');
+  if (from > to) return showModalError('วันที่เริ่มต้องไม่เกินวันที่สิ้นสุด');
+  setBusy(true);
+  const btnEl = document.querySelector('[data-act=export-run]');
+  if (btnEl) { btnEl.disabled = true; btnEl.lastChild.textContent = 'กำลังสร้างไฟล์…'; }
+  try {
+    const rep = await buildReport(from, to);
+    const bytes = window.buildXlsx(rep.sheets, window.fflate);
+    const file = `รายงานตะกร้า_${rep.scope.replace(/[\\/:*?"<>|\s]+/g, '-')}_${from}_ถึง_${to}.xlsx`;
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    const a = document.createElement('a'); a.href = url; a.download = file; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    modalResult({ ok: true }, `ดาวน์โหลด ${file} แล้ว (รับ–จ่าย ${rep.counts.moves} รายการ, ใบจอง ${rep.counts.bookings} ใบ)`);
+  } catch (e) {
+    console.error(e);
+    showModalError('สร้างไฟล์ไม่สำเร็จ กรุณาลองใหม่');
+    if (btnEl) { btnEl.disabled = false; btnEl.lastChild.textContent = 'ดาวน์โหลด Excel'; }
+  } finally { setBusy(false); }
+}
+
 // ---------------------------------------------------------------- events
 function setPath(path, v) { const k = path.split('.'); let o = ui; while (k.length > 1) o = o[k.shift()]; o[k[0]] = v; }
 const flash = (ok, text, title) => { ui.flash = { ok, text, title }; };
@@ -626,6 +761,8 @@ document.addEventListener('click', async (e) => {
         const no = byId(db.bookings, id)?.no;
         return modalResult(await run(() => api.reject(id, val('m-reason'))), `ปฏิเสธ ${no} แล้ว ยอดคืนเป็นยอดว่างให้จอง`);
       }
+      case 'export-open': return exportModal();
+      case 'export-run': return runExport();
       case 'writeoff-open': return writeOffModal();
       case 'writeoff-confirm': {
         const b = Number(val('m-basket')), q = Number(val('m-qty')), n = val('m-note');
