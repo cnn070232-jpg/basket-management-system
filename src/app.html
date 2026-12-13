@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#002452">
+<title>ระบบบริหารตะกร้า</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Red+Hat+Mono:wght@500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0..1,0&display=block" rel="stylesheet">
+<style>/*TAILWIND*/</style>
+<style>
+  body { font-variant-numeric: tabular-nums; -webkit-tap-highlight-color: transparent; }
+  input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  input[type=number] { -moz-appearance: textfield; }
+  select { padding-right: 2.5rem !important; }
+  .material-symbols-outlined { font-family: 'Material Symbols Outlined'; font-weight: normal; font-style: normal; line-height: 1; letter-spacing: normal; text-transform: none; display: inline-block; white-space: nowrap; direction: ltr; -webkit-font-smoothing: antialiased; font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24; user-select: none; overflow: hidden; }
+  .icon-fill { font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 24; }
+</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+<div id="busy" class="hidden fixed top-0 inset-x-0 h-1 bg-light-primary animate-pulse z-[60]"></div>
+<div id="app"></div>
+<script src="vendor/supabase-js-2.120.0.js"></script>
+<script src="config.js"></script>
+<script>
+'use strict';
+/* ระบบบริหารตะกร้า — หน้าเว็บ (GitHub Pages) + ข้อมูลบน Supabase. แก้ไขที่ src/ แล้วรัน npm run build */
+// ---------------------------------------------------------------- helpers
+const TZ = 'Asia/Bangkok';
+const fDate = new Intl.DateTimeFormat('th-TH', { day: 'numeric', month: 'short', year: 'numeric', timeZone: TZ });
+const fDM = new Intl.DateTimeFormat('th-TH', { day: 'numeric', month: 'short', timeZone: TZ });
+const fTime = new Intl.DateTimeFormat('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: TZ });
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
+const thDate = (iso) => fDate.format(new Date(iso + 'T12:00:00+07:00'));
+const thDateTime = (t) => `${fDate.format(new Date(t))} · ${fTime.format(new Date(t))}`;
+const thShort = (t) => `${fDM.format(new Date(t))} ${fTime.format(new Date(t))}`;
+const addDays = (iso, n) => { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+function waited(t) {
+  const m = Math.max(0, Math.floor((Date.now() - new Date(t).getTime()) / 60000));
+  if (m < 60) return `${m} นาที`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} ชม.${m % 60 ? ` ${m % 60} นาที` : ''}`;
+  return `${Math.floor(h / 24)} วัน${h % 24 ? ` ${h % 24} ชม.` : ''}`;
+}
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const cx = (...c) => c.filter(Boolean).join(' ');
+class DomainError extends Error {}
+const fail = (m) => { throw new DomainError(m); };
+// ---------------------------------------------------------------- Supabase data layer
+// Business rules run inside the database (see supabase/migrations). The page only reads what
+// row-level security lets the signed-in user see and calls the rule functions.
+const sb = window.supabase.createClient(window.BMS_CONFIG.supabaseUrl, window.BMS_CONFIG.supabaseKey, {
+  auth: { persistSession: true, autoRefreshToken: true },
+});
+let db = null;          // cache of what this user may see; null until signed in and loaded
+let session = null;
+
+const byId = (arr, id) => (arr || []).find((x) => String(x.id) === String(id));
+const must = ({ data, error }) => { if (error) throw error; return data; };
+
+async function refresh() {
+  const { data: s } = await sb.auth.getSession();
+  session = s.session;
+  if (!session) { db = null; return; }
+  const meRow = must(await sb.from('app_users').select('*').eq('id', session.user.id).maybeSingle());
+  if (!meRow || !meRow.active) { db = { me: null }; return; }
+  const isAdmin = meRow.role === 'admin';
+  const [departments, baskets, recipients, bookings, movements, names, balances, deptStock, users] = await Promise.all([
+    sb.from('departments').select('*').order('name'),
+    sb.from('baskets').select('*').order('code'),
+    sb.from('recipients').select('*').order('name'),
+    sb.from('bookings').select('*, booking_lines(basket_id, qty)').order('created_at', { ascending: false }).limit(1000),
+    sb.from('movements').select('*').order('created_at', { ascending: false }).limit(1000),
+    sb.rpc('user_names'),
+    sb.rpc('basket_balances'),
+    sb.rpc('dept_stock'),
+    isAdmin ? sb.from('app_users').select('*').order('role', { ascending: false }).order('full_name') : Promise.resolve({ data: [] }),
+  ]).then((rs) => rs.map(must));
+  const userMap = (u) => ({ id: u.id, fullName: u.full_name, email: u.email, empCode: u.emp_code, role: u.role, departmentId: u.department_id, active: u.active });
+  db = {
+    me: userMap(meRow),
+    departments, baskets, recipients,
+    bookings: bookings.map((b) => ({
+      id: b.id, no: b.booking_no, departmentId: b.department_id, needDate: b.need_date, status: b.status, note: b.note || '',
+      createdBy: b.created_by, createdAt: b.created_at, decidedBy: b.decided_by, decidedAt: b.decided_at, rejectReason: b.reject_reason,
+      cancelledBy: b.cancelled_by, cancelledAt: b.cancelled_at,
+      lines: b.booking_lines.map((l) => ({ basketId: l.basket_id, qty: l.qty })).sort((x, y) => x.basketId - y.basketId),
+    })).map((b) => ({ ...b, createdAt: Date.parse(b.createdAt), decidedAt: b.decidedAt && Date.parse(b.decidedAt), cancelledAt: b.cancelledAt && Date.parse(b.cancelledAt) })),
+    movements: movements.map((m) => ({
+      id: m.id, type: m.type, basketId: m.basket_id, qty: m.qty, departmentId: m.department_id, recipientId: m.recipient_id,
+      source: m.source, bookingId: m.booking_id, date: m.movement_date, note: m.note || '', by: m.created_by, createdAt: Date.parse(m.created_at),
+    })),
+    // admins get full accounts; everyone gets display names for "approved by …"
+    users: isAdmin ? users.map(userMap) : names.map((n) => ({ id: n.id, fullName: n.full_name })),
+    balances: balances.map((b) => ({ id: b.basket_id, code: b.code, name: b.name, active: b.active, onHand: b.on_hand, reserved: b.reserved, available: b.available, atDepts: b.at_departments })),
+    deptStock,
+  };
+}
+
+function balances() { return db.balances; }
+function deptStock(deptId) {
+  return db.deptStock.filter((r) => r.department_id === deptId)
+    .map((r) => ({ ...byId(db.baskets, r.basket_id), onHand: r.on_hand, received: r.received, issued: r.issued }))
+    .sort((a, b) => a.code.localeCompare(b.code));
+}
+
+const lines = (arr) => arr.map((l) => ({ basket_id: Number(l.basketId), qty: Number(l.qty) }));
+const api = {
+  createBooking: (o) => sb.rpc('create_booking', { p_need_date: o.needDate || null, p_lines: lines(o.lines), p_note: o.note || null }),
+  cancelBooking: (id) => sb.rpc('cancel_booking', { p_booking: id }),
+  approve: (id) => sb.rpc('approve_booking', { p_booking: id }),
+  reject: (id, reason) => sb.rpc('reject_booking', { p_booking: id, p_reason: reason }),
+  deptIssue: (o) => sb.rpc('dept_issue', { p_recipient: Number(o.recipientId) || null, p_date: o.date || null, p_lines: lines(o.lines), p_note: o.note || null }),
+  receive: (o) => sb.rpc('receive_baskets', { p_source: o.source || null, p_department: Number(o.departmentId) || null, p_date: o.date || null, p_lines: lines(o.lines), p_note: o.note || null }),
+  adjustOut: (o) => sb.rpc('adjust_out', { p_basket: o.basketId, p_qty: o.qty, p_note: o.note }),
+  saveBasket: (id, code, name) => sb.rpc('save_basket', { p_id: id || null, p_code: code, p_name: name }),
+  setActive: (table, id, v) => sb.rpc('set_active', { p_table: table, p_id: id, p_active: v }),
+  setUserActive: (id, v) => sb.rpc('set_user_active', { p_user: id, p_active: v }),
+  addNamed: (table, name) => sb.rpc('add_named', { p_table: table, p_name: name }),
+  adminUsers: (body) => sb.functions.invoke('admin-users', { body }),
+};
+
+/** call the database, then reload what the user sees. Returns { ok, data } or { ok:false, error } in Thai. */
+async function run(call) {
+  setBusy(true);
+  try {
+    const { data, error } = await call();
+    if (error) {
+      let msg = error.message;
+      if (error.context && typeof error.context.json === 'function') { try { msg = (await error.context.json()).error || msg; } catch {} }
+      return { ok: false, error: /fetch|network/i.test(msg) ? 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาลองใหม่' : msg };
+    }
+    await refresh();
+    return { ok: true, data };
+  } catch (e) {
+    console.error(e);
+    return { ok: false, error: 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาลองใหม่' };
+  } finally { setBusy(false); }
+}
+function setBusy(on) { document.body.style.cursor = on ? 'progress' : ''; document.getElementById('busy')?.classList.toggle('hidden', !on); }
+
+// ---------------------------------------------------------------- UI building blocks (same classes as the Web app)
+const SOURCE = { dept_return: 'คืนจากแผนก', new: 'ตะกร้าใหม่', repaired: 'ซ่อมเสร็จ', other: 'อื่นๆ' };
+const STATUS = { pending: ['รออนุมัติ', 'warning'], approved: ['อนุมัติ', 'success'], rejected: ['ปฏิเสธ', 'error'], cancelled: ['ยกเลิก', 'neutral'] };
+const TONE = {
+  success: 'bg-success-container text-on-success-container', warning: 'bg-warning-container text-on-warning-container',
+  error: 'bg-light-error-container text-light-on-error-container', neutral: 'bg-light-surface-container-high text-light-on-surface-variant',
+  info: 'bg-light-secondary-container text-light-on-secondary-container',
+};
+const btn = {
+  primary: 'inline-flex items-center justify-center gap-gutter-sm min-h-[44px] px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container active:scale-[0.99] transition-colors duration-state-change disabled:bg-light-surface-container-high disabled:text-light-on-surface-variant disabled:cursor-not-allowed',
+  outline: 'inline-flex items-center justify-center gap-gutter-sm min-h-[40px] px-gutter-md py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-primary font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change disabled:text-light-outline disabled:cursor-not-allowed',
+  danger: 'inline-flex items-center justify-center gap-gutter-sm min-h-[40px] px-gutter-md py-gutter-xs rounded border border-light-error bg-light-surface-container-lowest text-light-error font-label text-label-lg hover:bg-light-error-container/40 transition-colors duration-state-change disabled:opacity-50',
+  dangerSolid: 'inline-flex items-center justify-center gap-gutter-sm min-h-[40px] px-gutter-md py-gutter-xs rounded bg-light-error text-light-on-error font-label text-label-lg hover:opacity-90 disabled:opacity-50',
+  small: 'inline-flex items-center justify-center gap-gutter-xs min-h-[32px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-label text-label-md hover:bg-light-surface-container-low disabled:opacity-40 disabled:cursor-not-allowed',
+};
+const card = 'bg-light-surface-container-lowest border border-light-outline-variant rounded-md';
+const input = 'w-full min-h-[44px] px-gutter-md py-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-body-lg text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary';
+const icon = (n, c = 'text-[20px]', fill = false) => `<span class="material-symbols-outlined ${fill ? 'icon-fill' : ''} ${c}" aria-hidden="true">${n}</span>`;
+const chip = (code) => `<span class="font-mono text-mono-sm text-light-primary bg-light-secondary-container px-gutter-sm py-0.5 rounded-sm w-fit shrink-0">${esc(code)}</span>`;
+const badge = (tone, text) => `<span class="inline-flex items-center px-gutter-md py-gutter-xs rounded-full shrink-0 font-label text-label-md tabular-nums ${TONE[tone]}">${text}</span>`;
+const statusBadge = (s) => badge(STATUS[s][1], STATUS[s][0]);
+function banner(tone, title, body, closable = true) {
+  const c = { success: 'bg-success-container text-on-success-container border-success', error: 'bg-light-error-container text-light-on-error-container border-light-error', info: 'bg-light-secondary-container/60 text-light-on-secondary-container border-light-outline-variant' }[tone];
+  const ic = { success: 'check_circle', error: 'error', info: 'info' }[tone];
+  return `<div role="${tone === 'error' ? 'alert' : 'status'}" class="border rounded-md p-gutter-md flex items-start justify-between gap-gutter-sm ${c}">
+    <div class="flex items-start gap-gutter-sm">${icon(ic, 'text-[20px] shrink-0 mt-0.5')}<div class="flex flex-col gap-gutter-xs">
+    ${title ? `<span class="font-title text-title-sm">${esc(title)}</span>` : ''}${body ? `<span class="font-body text-body-sm">${esc(body)}</span>` : ''}</div></div>
+    ${closable ? `<button type="button" data-act="flash-close" aria-label="ปิดการแจ้งเตือน" class="p-gutter-xs rounded hover:bg-light-surface-container-lowest/40">${icon('close', 'text-[18px]')}</button>` : ''}</div>`;
+}
+const flashHtml = () => (ui.flash ? banner(ui.flash.ok ? 'success' : 'error', ui.flash.title, ui.flash.text) : '');
+const section = (title, aside = '') => `<div class="flex items-center justify-between gap-gutter-sm"><h2 class="font-title text-title-md text-light-on-surface">${title}</h2>${aside !== '' ? `<span class="font-body text-body-sm text-light-on-surface-variant tabular-nums">${aside}</span>` : ''}</div>`;
+const empty = (ic, title, body) => `<div class="${card} p-gutter-xl flex flex-col items-center text-center gap-gutter-sm">${icon(ic, 'text-[32px] text-light-outline')}<p class="font-title text-title-sm">${title}</p>${body ? `<p class="font-body text-body-sm text-light-on-surface-variant">${body}</p>` : ''}</div>`;
+function stepper(scope, id, value, max, label, disabled = false) {
+  const invalid = value > max;
+  return `<div role="group" aria-label="${esc(label)}" class="inline-flex items-center border rounded bg-light-surface-container-lowest overflow-hidden shrink-0 ${invalid ? 'border-light-error' : 'border-light-outline-variant'}">
+    <button type="button" data-act="step" data-scope="${scope}" data-id="${id}" data-d="-1" data-max="${max}" aria-label="ลดจำนวน ${esc(label)}" ${disabled || value <= 0 ? 'disabled' : ''} class="w-11 h-11 inline-flex items-center justify-center hover:bg-light-surface-container-low disabled:text-light-outline-variant disabled:cursor-not-allowed">${icon('remove', 'text-[18px]')}</button>
+    <input type="number" inputmode="numeric" min="0" max="${max}" value="${value}" ${disabled ? 'disabled' : ''} data-qty="${scope}" data-id="${id}" aria-label="จำนวน ${esc(label)}"
+      class="w-14 h-11 text-center border-y-0 border-x font-mono text-mono-md tabular-nums focus:ring-0 focus:outline-none disabled:bg-light-surface-container-low disabled:text-light-outline-variant ${invalid ? 'bg-light-error-container/20 text-light-error border-light-error' : 'border-light-outline-variant'}">
+    <button type="button" data-act="step" data-scope="${scope}" data-id="${id}" data-d="1" data-max="${max}" aria-label="เพิ่มจำนวน ${esc(label)}" ${disabled || value >= max ? 'disabled' : ''} class="w-11 h-11 inline-flex items-center justify-center text-light-primary hover:bg-light-surface-container-low disabled:text-light-outline-variant disabled:cursor-not-allowed">${icon('add', 'text-[18px]')}</button></div>`;
+}
+const field = (label, req, inner) => `<label class="flex flex-col gap-gutter-sm"><span class="font-label text-label-lg">${label}${req ? ' <span class="text-light-error">*</span>' : ''}</span>${inner}</label>`;
+const opt = (v, text, sel) => `<option value="${esc(v)}" ${String(sel) === String(v) ? 'selected' : ''}>${esc(text)}</option>`;
+function modal(title, body, footer) {
+  return `<div class="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40" data-act="modal-backdrop">
+    <div role="dialog" aria-modal="true" aria-label="${esc(title)}" class="w-full sm:max-w-lg bg-light-surface-container-lowest rounded-t-lg sm:rounded-lg border border-light-outline-variant max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-light-outline-variant"><h2 class="font-title text-title-lg">${esc(title)}</h2>
+        <button type="button" data-act="modal-close" aria-label="ปิด" class="p-gutter-xs rounded hover:bg-light-surface-container-low">${icon('close')}</button></div>
+      <div class="px-gutter-xl py-gutter-lg flex flex-col gap-gutter-md">${body}</div>
+      <div class="px-gutter-xl py-gutter-lg border-t border-light-outline-variant flex justify-end gap-gutter-sm">${footer}</div></div></div>`;
+}
+
+// ---------------------------------------------------------------- state & routing
+const ui = { flash: null, modal: null, book: { step: 'select', needDate: '', qty: {}, note: '', dateErr: false }, issue: null, receive: null, bookingsFilter: 'all', approvalsDate: '', bkSearch: '', bkStatus: 'all', userFilter: '', usersTab: 'users', confirm: null, loading: true };
+const me = () => db?.me ?? null;
+const route = () => location.hash.slice(1) || '/login';
+function go(path) { ui.flash = null; ui.modal = null; ui.confirm = null; if (location.hash.slice(1) === path) render(); else location.hash = path; }
+window.addEventListener('hashchange', () => { ui.flash = null; ui.modal = null; ui.confirm = null; render(); window.scrollTo(0, 0); });
+
+function render() {
+  const app = document.getElementById('app');
+  if (ui.loading) { app.innerHTML = `<div class="min-h-screen flex items-center justify-center text-light-on-surface-variant font-body text-body-md">กำลังโหลดข้อมูล…</div>`; return; }
+  const u = me(); const r = route();
+  if (!u && r !== '/login') return go('/login');
+  if (u && (r === '/login' || r === '/')) return go(u.role === 'admin' ? '/admin/approvals' : '/dept/book');
+  if (u && u.role === 'dept' && r.startsWith('/admin')) return go('/dept/book');
+  if (u && u.role === 'admin' && r.startsWith('/dept')) return go('/admin/approvals');
+  const pages = { '/login': pLogin, '/dept/book': pBook, '/dept/bookings': pBookings, '/dept/stock': pDeptStock, '/dept/issue': pIssue,
+    '/admin/approvals': pApprovals, '/admin/stock': pAdminStock, '/admin/receive': pReceive, '/admin/baskets': pBaskets, '/admin/users': pUsers };
+  const page = pages[r] || pages['/login'];
+  app.innerHTML = r === '/login' ? page() : r.startsWith('/dept') ? deptShell(u, page(u)) : adminShell(u, page(u));
+  document.title = (document.querySelector('h1')?.textContent || 'ระบบบริหารตะกร้า') + ' — ระบบบริหารตะกร้า';
+}
+
+// ---------------------------------------------------------------- shells
+function deptShell(u, body) {
+  const nav = [['/dept/book', 'จองตะกร้า', 'add_box'], ['/dept/bookings', 'สถานะจอง', 'fact_check'], ['/dept/stock', 'สต็อคแผนก', 'inventory'], ['/dept/issue', 'จ่ายตะกร้า', 'outbox']];
+  return `<div class="min-h-screen flex flex-col max-w-md mx-auto bg-light-surface sm:border-x border-light-outline-variant">
+    <header class="sticky top-0 z-30 bg-light-surface-container-lowest border-b border-light-outline-variant px-page-margin py-gutter-md flex items-center justify-between gap-gutter-sm">
+      <div class="flex items-center gap-gutter-sm min-w-0"><div class="w-9 h-9 rounded bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">${icon('inventory_2')}</div>
+        <div class="flex flex-col min-w-0"><span class="font-title text-title-sm">ระบบบริหารตะกร้า</span><span class="font-body text-body-sm text-light-on-surface-variant truncate">${esc(u.fullName)}</span></div></div>
+      <button type="button" data-act="logout" title="ออกจากระบบ" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full bg-light-secondary-container text-light-on-secondary-container shrink-0">
+        ${icon('factory', 'text-[16px]')}<span class="font-label text-label-md">${esc(byId(db.departments, u.departmentId).name)}</span>${icon('logout', 'text-[16px]')}</button>
+    </header>
+    <div class="flex-1 flex flex-col">${body}</div>
+    <nav aria-label="เมนูหลักแผนก" class="sticky bottom-0 z-30 h-[64px] bg-light-surface-container-lowest border-t border-light-outline-variant grid grid-cols-4">
+      ${nav.map(([h, l, i]) => { const a = route() === h; return `<a href="#${h}" ${a ? 'aria-current="page"' : ''} class="flex flex-col items-center justify-center gap-gutter-xs ${a ? 'text-light-primary bg-light-surface-container-low/60 border-t-2 border-light-primary' : 'text-light-on-surface-variant hover:text-light-on-surface'}">${icon(i, 'text-[22px]', a)}<span class="font-label text-label-md">${l}</span></a>`; }).join('')}
+    </nav>${ui.modal ? ui.modal() : ''}</div>`;
+}
+const pageHead = (title, aside = '', sub = '', extra = '') => `<div class="bg-light-surface-container-lowest border-b border-light-outline-variant px-page-margin pt-gutter-lg pb-gutter-md flex flex-col gap-gutter-md">
+  <div class="flex items-start justify-between gap-gutter-sm"><div class="flex flex-col gap-gutter-xs"><h1 class="font-headline text-headline-lg-mobile">${title}</h1>${sub ? `<p class="font-body text-body-sm text-light-on-surface-variant">${sub}</p>` : ''}</div>${aside}</div>${extra}</div>`;
+
+function adminShell(u, body) {
+  const pending = db.bookings.filter((b) => b.status === 'pending').length;
+  const nav = [['/admin/approvals', 'อนุมัติใบจอง', 'fact_check'], ['/admin/stock', 'สต็อคคงเหลือกลาง', 'warehouse'], ['/admin/receive', 'รับเข้าตะกร้า', 'move_to_inbox'], ['/admin/baskets', 'จัดการรายการตะกร้า', 'category'], ['/admin/users', 'จัดการแผนกและผู้ใช้', 'group']];
+  return `<div class="min-h-screen lg:flex bg-light-surface">
+    <aside class="lg:w-64 lg:shrink-0 lg:h-screen lg:sticky lg:top-0 bg-light-surface-container-lowest border-b lg:border-b-0 lg:border-r border-light-outline-variant flex flex-col">
+      <div class="px-gutter-lg py-gutter-md lg:py-gutter-lg flex items-center justify-between gap-gutter-sm">
+        <div class="flex items-center gap-gutter-sm"><div class="w-9 h-9 rounded bg-light-primary text-light-on-primary flex items-center justify-center">${icon('inventory_2')}</div>
+          <div class="flex flex-col"><span class="font-title text-title-sm">ระบบบริหารตะกร้า</span><span class="font-body text-body-sm text-light-on-surface-variant">Admin คลังกลาง</span></div></div>
+        <button type="button" data-act="logout" aria-label="ออกจากระบบ" class="lg:hidden w-10 h-10 rounded inline-flex items-center justify-center text-light-on-surface-variant hover:bg-light-surface-container-low">${icon('logout')}</button></div>
+      <nav aria-label="เมนู Admin" class="flex lg:flex-col gap-gutter-xs px-gutter-md pb-gutter-sm lg:pb-0 overflow-x-auto">
+        ${nav.map(([h, l, i]) => { const a = route() === h; return `<a href="#${h}" ${a ? 'aria-current="page"' : ''} class="shrink-0 flex items-center gap-gutter-sm min-h-[44px] px-gutter-md rounded font-label text-label-lg ${a ? 'bg-light-secondary-container text-light-on-secondary-container' : 'text-light-on-surface-variant hover:bg-light-surface-container-low hover:text-light-on-surface'}">${icon(i, 'text-[20px]', a)}<span class="flex-1 whitespace-nowrap">${l}</span>${h === '/admin/approvals' && pending ? `<span class="inline-flex items-center justify-center min-w-[22px] h-[22px] px-gutter-xs rounded-full bg-light-primary text-light-on-primary font-label text-label-sm">${pending}</span>` : ''}</a>`; }).join('')}
+      </nav>
+      <div class="hidden lg:flex mt-auto mx-gutter-lg py-gutter-lg border-t border-light-outline-variant items-center gap-gutter-sm">
+        <span class="w-8 h-8 rounded-full bg-light-primary-container text-light-on-primary-container inline-flex items-center justify-center font-label text-label-md">${esc(u.fullName.slice(0, 1))}</span>
+        <div class="flex flex-col min-w-0 flex-1"><span class="font-title text-title-sm truncate">${esc(u.fullName)}</span><span class="font-body text-body-sm text-light-on-surface-variant">แผนกบริหารตะกร้า</span></div>
+        <button type="button" data-act="logout" title="ออกจากระบบ" class="w-9 h-9 rounded inline-flex items-center justify-center text-light-on-surface-variant hover:bg-light-surface-container-low">${icon('logout', 'text-[18px]')}</button></div>
+    </aside>
+    <div class="flex-1 min-w-0 flex flex-col">${body}</div>${ui.modal ? ui.modal() : ''}</div>`;
+}
+const adminHead = (title, sub, actions = '') => `<header class="bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-lg lg:px-gutter-xl py-gutter-lg flex flex-col md:flex-row md:items-center justify-between gap-gutter-md">
+  <div class="flex flex-col gap-gutter-xs"><h1 class="font-headline text-headline-lg-mobile lg:text-headline-md">${title}</h1><p class="font-body text-body-md text-light-on-surface-variant">${sub}</p></div>
+  ${actions ? `<div class="flex flex-wrap items-center gap-gutter-sm">${actions}</div>` : ''}</header>`;
+const adminMain = (inner) => `<main class="flex-1 px-gutter-lg lg:px-gutter-xl py-gutter-xl flex flex-col gap-gutter-xl max-w-6xl w-full">${inner}</main>`;
+const th = 'px-gutter-lg py-gutter-md';
+
+// ---------------------------------------------------------------- department pages
+function pBook(u) {
+  const s = ui.book, baskets = balances().filter((b) => b.active);
+  const chosen = baskets.filter((b) => (s.qty[b.id] ?? 0) > 0).map((b) => ({ ...b, qty: s.qty[b.id], available: Math.max(0, b.available) }));
+  const total = chosen.reduce((a, b) => a + b.qty, 0), over = chosen.some((b) => b.qty > b.available);
+  const myPending = db.bookings.filter((b) => b.departmentId === u.departmentId && b.status === 'pending').length;
+  if (s.step === 'confirm') {
+    return `<div class="sticky top-[61px] z-20 bg-light-surface-container-lowest border-b border-light-outline-variant px-page-margin py-gutter-md flex items-center gap-gutter-sm">
+        <button type="button" data-act="book-back" aria-label="กลับไปแก้ไขรายการ" class="w-10 h-10 rounded inline-flex items-center justify-center hover:bg-light-surface-container-low">${icon('arrow_back')}</button>
+        <div class="flex flex-col"><h1 class="font-title text-title-lg">ยืนยันรายการจองตะกร้า</h1><span class="font-body text-body-sm text-light-on-surface-variant">ตรวจสอบรายการก่อนส่งอนุมัติ</span></div></div>
+      <main class="flex-1 px-page-margin py-gutter-lg pb-gutter-xl flex flex-col gap-gutter-lg">${flashHtml()}
+        <section class="${card} p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant"><h2 class="font-title text-title-md">ข้อมูลใบจอง</h2>${badge('warning', 'รอการยืนยัน')}</div>
+          <dl class="grid grid-cols-2 gap-gutter-md">
+            ${[['แผนกผู้ขอใช้', esc(byId(db.departments, u.departmentId).name)], ['วันที่ต้องการใช้', `<span class="text-light-primary">${thDate(s.needDate)}</span>`], ['จำนวนรายการ', `${chosen.length} รายการ`], ['จำนวนรวมทั้งหมด', `${total} ใบ`]]
+              .map(([l, v]) => `<div class="flex flex-col gap-gutter-xs"><dt class="font-body text-body-sm text-light-on-surface-variant">${l}</dt><dd class="font-title text-title-sm">${v}</dd></div>`).join('')}</dl></section>
+        ${section('รายการตะกร้าที่เลือก', `${chosen.length} รายการ`)}
+        <section class="${card} overflow-hidden">${chosen.map((b) => `<div class="p-gutter-lg flex items-center justify-between gap-gutter-sm border-b border-light-outline-variant">
+            <div class="flex flex-col gap-gutter-xs"><div class="flex items-center gap-gutter-sm">${chip(b.code)}<span class="font-body text-body-sm text-light-on-surface-variant">ว่าง ${b.available} → ${b.available - b.qty} ใบ</span></div><span class="font-title text-title-sm">${esc(b.name)}</span></div>
+            <span class="font-headline text-headline-sm text-light-primary shrink-0">${b.qty} <span class="font-body text-body-sm text-light-on-surface-variant">ใบ</span></span></div>`).join('')}
+          <div class="p-gutter-lg flex items-center justify-between bg-light-surface-container-low"><span class="font-title text-title-sm">รวมจำนวนที่ขอจอง</span><span class="font-headline text-headline-sm text-light-primary">${total} ใบ</span></div></section>
+        <label class="${card} p-gutter-lg flex flex-col gap-gutter-sm"><span class="font-label text-label-lg">หมายเหตุถึงผู้ดูแลสต็อค (ถ้ามี)</span>
+          <input data-bind="book.note" value="${esc(s.note)}" maxlength="500" placeholder="เช่น ใช้หน้างานไลน์เชื่อมช่วงเช้า" class="${input}"></label>
+        ${banner('info', '', 'ระบบจะกันยอดตะกร้าทันทีที่กดยืนยัน หากต้องการแก้ไขภายหลัง ให้กดยกเลิกใบจองที่หน้า "สถานะจอง" แล้วจองใหม่', false)}
+      </main>
+      <div class="sticky bottom-[64px] z-20 bg-light-surface-container-lowest border-t border-light-outline-variant px-page-margin py-gutter-md flex items-center gap-gutter-md">
+        <button type="button" data-act="book-back" class="${btn.outline}">แก้ไขรายการ</button>
+        <button type="button" data-act="book-submit" class="${btn.primary} flex-1" ${chosen.length ? '' : 'disabled'}>${icon('check')}ยืนยันส่งใบจอง (${total} ใบ)</button></div>`;
+  }
+  return `${pageHead('จองตะกร้า', `<span class="font-body text-body-sm text-light-on-surface-variant">อัปเดตล่าสุด ${fTime.format(new Date())}</span>`, '',
+      `<div role="tablist" class="grid grid-cols-2 gap-gutter-xs p-gutter-xs rounded bg-light-surface-container-low border border-light-outline-variant">
+        <span role="tab" aria-selected="true" class="min-h-[40px] rounded-sm bg-light-surface-container-lowest text-light-primary border border-light-outline-variant flex items-center justify-center font-label text-label-lg">จองตะกร้าใหม่</span>
+        <a role="tab" href="#/dept/bookings" class="min-h-[40px] rounded-sm text-light-on-surface-variant hover:text-light-on-surface flex items-center justify-center gap-gutter-xs font-label text-label-lg">ใบจองของฉัน${myPending ? `<span class="inline-flex items-center justify-center min-w-[20px] h-[20px] px-gutter-xs rounded-full bg-light-primary text-light-on-primary font-label text-label-sm">${myPending}</span>` : ''}</a></div>`)}
+    <main class="flex-1 px-page-margin py-gutter-lg pb-gutter-xl flex flex-col gap-gutter-lg">${flashHtml()}
+      <div class="${card} p-gutter-lg flex flex-col gap-gutter-sm">
+        <label for="need-date" class="flex items-center justify-between"><span class="font-label text-label-lg">วันที่ต้องการใช้ <span class="text-light-error">*</span></span><span class="font-body text-body-sm text-light-on-surface-variant">จำเป็นต้องระบุ</span></label>
+        <input id="need-date" type="date" min="${today()}" value="${s.needDate}" data-bind="book.needDate" data-rerender class="${input} ${s.dateErr ? 'border-light-error' : ''}">
+        ${s.dateErr ? '<p class="font-body text-body-sm text-light-error">กรุณาระบุวันที่ต้องการใช้ก่อนส่งใบจอง</p>' : ''}</div>
+      ${section('รายการตะกร้าที่เปิดจอง', `${baskets.length} รายการ`)}
+      <div class="flex flex-col gap-gutter-md">${baskets.map((b) => {
+        const av = Math.max(0, b.available), out = av <= 0, v = s.qty[b.id] ?? 0;
+        return `<article class="${out ? 'bg-light-surface-container-low' : 'bg-light-surface-container-lowest'} border border-light-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+          <header class="flex items-start justify-between gap-gutter-sm"><div class="flex flex-col gap-gutter-xs">${chip(b.code)}<h3 class="font-title text-title-md">${esc(b.name)}</h3></div>${out ? badge('error', 'ไม่มีของ') : badge('success', `ว่าง ${av} ใบ`)}</header>
+          <div class="flex items-center justify-between gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant"><span class="font-body text-body-sm text-light-on-surface-variant">คงเหลือจริง ${b.onHand} · รออนุมัติ ${b.reserved}</span>${stepper('book', b.id, v, av, b.code, out)}</div>
+          ${v > av ? `<p role="alert" class="font-body text-body-sm text-light-error">จองได้สูงสุด ${av} ใบ</p>` : ''}</article>`; }).join('')}</div>
+    </main>
+    <div class="sticky bottom-[64px] z-20 bg-light-surface-container-lowest border-t border-light-outline-variant px-page-margin py-gutter-md flex items-center justify-between gap-gutter-md">
+      <div class="flex flex-col"><span class="font-title text-title-sm">เลือก ${chosen.length} รายการ</span><span class="font-body text-body-sm text-light-on-surface-variant">รวม ${total} ใบ${s.needDate ? ` · ใช้ ${thDate(s.needDate)}` : ' · ยังไม่ระบุวันที่'}</span></div>
+      <button type="button" data-act="book-review" class="${btn.primary} shrink-0" ${!chosen.length || over ? 'disabled' : ''}>${icon('send')}ส่งใบจอง (${chosen.length})</button></div>`;
+}
+
+function bookingCard(b, { admin = false } = {}) {
+  const dept = byId(db.departments, b.departmentId).name, who = (id) => esc(byId(db.users, id)?.fullName ?? '');
+  const lines = b.lines.map((l) => { const k = byId(db.baskets, l.basketId); return `<li class="flex items-center justify-between gap-gutter-sm font-body text-body-md"><span><span class="font-mono text-mono-sm text-light-primary">${esc(k.code)}</span> ${esc(k.name)}</span><span class="font-title text-title-sm shrink-0">${l.qty} ใบ</span></li>`; }).join('');
+  let foot = '';
+  if (admin) {
+    foot = `<div class="pt-gutter-sm border-t border-light-outline-variant flex justify-end gap-gutter-sm">
+      <button type="button" data-act="reject-open" data-id="${b.id}" class="${btn.danger}">ปฏิเสธ</button>
+      <button type="button" data-act="approve" data-id="${b.id}" class="${btn.primary}">${icon('check')}อนุมัติใบจอง</button></div>`;
+  } else if (b.status === 'pending') {
+    foot = `<div class="flex justify-end pt-gutter-sm border-t border-light-outline-variant">${ui.confirm === b.id
+      ? `<span class="inline-flex gap-gutter-sm"><button type="button" data-act="confirm-no" class="${btn.small}">ไม่ใช่</button><button type="button" data-act="cancel-booking" data-id="${b.id}" class="${btn.dangerSolid}">ยืนยันยกเลิก</button></span>`
+      : `<button type="button" data-act="confirm-ask" data-id="${b.id}" class="${btn.danger}">ยกเลิกใบจอง</button>`}</div>`;
+  } else if (b.status === 'approved') foot = `<p class="font-body text-body-sm text-light-on-surface-variant">อนุมัติโดย ${who(b.decidedBy)} · ${thShort(b.decidedAt)}</p>`;
+  else if (b.status === 'rejected') foot = `<p class="font-body text-body-sm text-light-on-surface-variant">ปฏิเสธโดย ${who(b.decidedBy)} · ${thShort(b.decidedAt)}</p><p class="font-body text-body-sm text-light-error">เหตุผล: ${esc(b.rejectReason)}</p>`;
+  else if (b.status === 'cancelled') foot = `<p class="font-body text-body-sm text-light-on-surface-variant">ยกเลิกโดย ${who(b.cancelledBy)} · ${thShort(b.cancelledAt)}</p>`;
+  const head = admin
+    ? `<div class="flex flex-wrap items-center gap-gutter-sm"><span class="font-mono text-mono-md">${b.no}</span>${badge('info', esc(dept))}<span class="font-body text-body-sm text-light-on-surface-variant">จองเมื่อ ${thShort(b.createdAt)} (รอ ${waited(b.createdAt)}) · โดย ${who(b.createdBy)}</span></div>
+       <div class="flex items-center gap-gutter-sm"><span class="font-label text-label-md text-light-primary">ใช้ ${thDate(b.needDate)}</span>${statusBadge(b.status)}</div>`
+    : `<div class="flex flex-col gap-gutter-xs"><span class="font-mono text-mono-md">${b.no}</span><span class="font-body text-body-sm text-light-on-surface-variant">ใช้ ${thDate(b.needDate)} · จองเมื่อ ${thShort(b.createdAt)}</span></div>${statusBadge(b.status)}`;
+  return `<article class="${card} p-gutter-lg flex flex-col gap-gutter-md"><header class="flex flex-wrap items-start justify-between gap-gutter-sm">${head}</header>
+    <ul class="rounded bg-light-surface-container-low px-gutter-md py-gutter-sm flex flex-col gap-gutter-xs">${lines}</ul>
+    ${b.note ? `<p class="font-body text-body-sm text-light-on-surface-variant">หมายเหตุ: ${esc(b.note)}</p>` : ''}${foot}</article>`;
+}
+
+function pBookings(u) {
+  const all = db.bookings.filter((b) => b.departmentId === u.departmentId).sort((a, b) => b.createdAt - a.createdAt);
+  const n = (s) => all.filter((b) => b.status === s).length, f = ui.bookingsFilter;
+  const list = f === 'all' ? all : all.filter((b) => b.status === f);
+  const tile = (l, v, c) => `<div class="border rounded p-gutter-sm flex flex-col gap-gutter-xs ${c}"><span class="font-body text-body-sm">${l}</span><span class="font-headline text-headline-sm">${v}</span></div>`;
+  const chips = [['all', 'ทั้งหมด'], ['pending', 'รออนุมัติ'], ['approved', 'อนุมัติ'], ['rejected', 'ปฏิเสธ'], ['cancelled', 'ยกเลิก']]
+    .map(([k, l]) => `<button type="button" data-act="bk-filter" data-v="${k}" class="shrink-0 min-h-[36px] inline-flex items-center px-gutter-md rounded-full border font-label text-label-md ${f === k ? 'bg-light-primary text-light-on-primary border-light-primary' : 'bg-light-surface-container-lowest border-light-outline-variant'}">${l}${k === 'all' || f === k ? ` (${k === 'all' ? all.length : n(k)})` : ''}</button>`).join('');
+  return `${pageHead('สถานะการจองตะกร้า', `<a href="#/dept/book" class="inline-flex items-center gap-gutter-xs font-label text-label-lg text-light-primary shrink-0">${icon('add', 'text-[18px]')}จองเพิ่ม</a>`, '',
+      `<div class="grid grid-cols-3 gap-gutter-sm">${tile('รออนุมัติ', n('pending'), 'bg-warning-container/60 border-warning/40 text-on-warning-container')}${tile('อนุมัติแล้ว', n('approved'), 'bg-success-container/60 border-success/40 text-on-success-container')}${tile('ปฏิเสธ/ยกเลิก', n('rejected') + n('cancelled'), 'bg-light-surface-container-low border-light-outline-variant')}</div>
+       <nav class="flex gap-gutter-sm overflow-x-auto -mx-page-margin px-page-margin pb-gutter-xs">${chips}</nav>`)}
+    <main class="flex-1 px-page-margin py-gutter-lg pb-gutter-xl flex flex-col gap-gutter-md">${flashHtml()}
+      ${list.length ? list.map((b) => bookingCard(b)).join('') : empty('receipt_long', 'ยังไม่มีใบจองในสถานะนี้', 'กดเมนู "จองตะกร้า" เพื่อสร้างใบจองใหม่')}</main>`;
+}
+
+function pDeptStock(u) {
+  const stock = deptStock(u.departmentId), held = stock.filter((s) => s.onHand > 0), total = held.reduce((a, s) => a + s.onHand, 0);
+  const moves = db.movements.filter((m) => m.departmentId === u.departmentId && (m.type === 'approve_issue' || m.type === 'dept_issue')).sort((a, b) => b.createdAt - a.createdAt || b.id - a.id).slice(0, 30);
+  const box = (l, v) => `<div class="border border-light-outline-variant rounded bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-xs"><span class="font-body text-body-sm text-light-on-surface-variant">${l}</span><span class="font-headline text-headline-md text-light-primary">${v}</span></div>`;
+  return `${pageHead('สต็อคของแผนก', `<span class="font-body text-body-sm text-light-on-surface-variant shrink-0">${esc(byId(db.departments, u.departmentId).name)} เท่านั้น</span>`, '', `<div class="grid grid-cols-2 gap-gutter-sm">${box('ตะกร้าที่ถืออยู่รวม', `${total} ใบ`)}${box('จำนวนรหัสตะกร้า', `${held.length} รหัส`)}</div>`)}
+    <main class="flex-1 px-page-margin py-gutter-lg pb-gutter-xl flex flex-col gap-gutter-lg">
+      ${section('ยอดคงเหลือปัจจุบัน', '<a href="#/dept/issue" class="font-label text-label-md text-light-primary">บันทึกจ่ายออก</a>')}
+      ${stock.length ? `<div class="flex flex-col gap-gutter-md">${stock.map((s) => `<article class="${card} p-gutter-lg flex items-center justify-between gap-gutter-md ${s.onHand ? '' : 'opacity-70'}">
+          <div class="flex flex-col gap-gutter-xs"><div class="flex items-center gap-gutter-sm">${chip(s.code)}<span class="font-body text-body-sm text-light-on-surface-variant">รับ ${s.received} · จ่าย ${s.issued}</span></div><h3 class="font-title text-title-md">${esc(s.name)}</h3></div>
+          <span class="font-headline text-headline-md text-light-primary shrink-0">${s.onHand} <span class="font-body text-body-sm text-light-on-surface-variant">ใบ</span></span></article>`).join('')}</div>`
+        : empty('inventory', 'แผนกยังไม่มีตะกร้า', 'เมื่อ Admin อนุมัติใบจอง ตะกร้าจะเข้าสต็อคแผนกทันที')}
+      ${section('ประวัติรับ–จ่ายล่าสุด', 'เรียงล่าสุดก่อน')}
+      ${moves.length ? `<ul class="${card} overflow-hidden">${moves.map((m) => { const out = m.type === 'dept_issue', k = byId(db.baskets, m.basketId);
+        return `<li class="p-gutter-lg flex items-start gap-gutter-md border-b border-light-outline-variant last:border-b-0">
+          <span class="w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 ${out ? 'bg-light-error-container text-light-on-error-container' : 'bg-success-container text-on-success-container'}">${icon(out ? 'north_east' : 'south_west', 'text-[18px]')}</span>
+          <div class="flex-1 min-w-0 flex flex-col gap-gutter-xs"><span class="font-title text-title-sm">${out ? 'จ่ายออก' : 'รับจาก Admin'} · ${esc(k.code)} ${esc(k.name)}</span>
+            <span class="font-body text-body-sm text-light-on-surface-variant">${out ? `ผู้รับ: ${esc(byId(db.recipients, m.recipientId)?.name)} · โดย ${esc(byId(db.users, m.by)?.fullName)}` : `อ้างอิง ${esc(byId(db.bookings, m.bookingId)?.no)} · อนุมัติโดย ${esc(byId(db.users, m.by)?.fullName)}`}</span>
+            <span class="font-body text-body-sm text-light-on-surface-variant">${thDateTime(m.createdAt)}</span></div>
+          <span class="font-mono text-mono-md shrink-0 ${out ? 'text-light-error' : 'text-success'}">${out ? '−' : '+'}${m.qty} ใบ</span></li>`; }).join('')}</ul>` : '<p class="font-body text-body-md text-light-on-surface-variant">ยังไม่มีรายการเคลื่อนไหว</p>'}
+    </main>`;
+}
+
+function pIssue(u) {
+  ui.issue ??= { recipientId: '', date: today(), qty: {}, note: '', touched: false };
+  const s = ui.issue, stock = deptStock(u.departmentId).filter((x) => x.onHand > 0), recs = db.recipients.filter((r) => r.active);
+  const chosen = stock.filter((x) => (s.qty[x.id] ?? 0) > 0), total = chosen.reduce((a, x) => a + s.qty[x.id], 0), over = chosen.some((x) => s.qty[x.id] > x.onHand);
+  const rn = byId(db.recipients, s.recipientId)?.name;
+  return `${pageHead('จ่ายตะกร้าของแผนก', '', 'บันทึกจ่ายออกให้ผู้รับปลายทาง (ตัดสต็อคแผนกทันที)')}
+    <main class="flex-1 px-page-margin py-gutter-lg pb-gutter-xl flex flex-col gap-gutter-lg">${flashHtml()}
+      <section class="${card} p-gutter-lg flex flex-col gap-gutter-md">
+        ${field('1. ผู้รับปลายทาง', true, `<select data-bind="issue.recipientId" data-rerender class="${input} ${s.touched && !s.recipientId ? 'border-light-error' : ''}">${opt('', '— เลือกผู้รับ —', s.recipientId)}${recs.map((r) => opt(r.id, r.name, s.recipientId)).join('')}</select>${s.touched && !s.recipientId ? '<span class="font-body text-body-sm text-light-error">กรุณาเลือกผู้รับปลายทาง</span>' : ''}`)}
+        ${field('2. วันที่จ่าย', true, `<input type="date" max="${today()}" value="${s.date}" data-bind="issue.date" class="${input}">`)}
+        ${field('หมายเหตุ (ถ้ามี)', false, `<input data-bind="issue.note" value="${esc(s.note)}" maxlength="500" placeholder="เช่น ส่งพร้อมงานล็อต 12" class="${input}">`)}
+      </section>
+      ${section('3. เลือกรายการตะกร้าที่จะจ่าย', `${stock.length} รายการในแผนก`)}
+      ${stock.length ? `<div class="flex flex-col gap-gutter-md">${stock.map((x) => { const v = s.qty[x.id] ?? 0; return `<article class="${card} p-gutter-lg flex flex-col gap-gutter-md">
+          <header class="flex items-start justify-between gap-gutter-sm"><div class="flex flex-col gap-gutter-xs">${chip(x.code)}<h3 class="font-title text-title-md">${esc(x.name)}</h3></div>${badge('info', `คงเหลือ ${x.onHand} ใบ`)}</header>
+          <div class="flex items-center justify-between gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant"><span class="font-body text-body-sm text-light-on-surface-variant">จ่ายได้สูงสุด ${x.onHand} ใบ</span>${stepper('issue', x.id, v, x.onHand, x.code)}</div>
+          ${v > x.onHand ? `<p role="alert" class="font-body text-body-sm text-light-error">จ่ายได้สูงสุด ${x.onHand} ใบ</p>` : ''}</article>`; }).join('')}</div>`
+        : empty('outbox', 'แผนกไม่มีตะกร้าให้จ่าย', 'ต้องได้รับอนุมัติใบจองก่อน จึงจะมีตะกร้าในสต็อคแผนก')}
+    </main>
+    <div class="sticky bottom-[64px] z-20 bg-light-surface-container-lowest border-t border-light-outline-variant px-page-margin py-gutter-md flex items-center justify-between gap-gutter-md">
+      <div class="flex flex-col min-w-0"><span class="font-title text-title-sm">เลือก ${chosen.length} รายการ</span><span class="font-body text-body-sm text-light-on-surface-variant truncate">รวมจ่าย ${total} ใบ${rn ? ` · ${esc(rn)}` : ''}</span></div>
+      <button type="button" data-act="issue-submit" class="${btn.primary} shrink-0" ${!chosen.length || over ? 'disabled' : ''}>${icon('outbox')}บันทึกจ่าย (${chosen.length})</button></div>`;
+}
+
+// ---------------------------------------------------------------- admin pages
+function pApprovals() {
+  const d = ui.approvalsDate, pend = db.bookings.filter((b) => b.status === 'pending').sort((a, b) => a.createdAt - b.createdAt);
+  const list = d ? pend.filter((b) => b.needDate === d) : pend;
+  const dates = [...new Set(pend.map((b) => b.needDate))].sort();
+  const demand = new Map();
+  for (const b of list) for (const l of b.lines) demand.set(l.basketId, (demand.get(l.basketId) ?? 0) + l.qty);
+  const recent = db.bookings.filter((b) => b.status === 'approved' || b.status === 'rejected').sort((a, b) => b.decidedAt - a.decidedAt).slice(0, 8);
+  const filter = `<label class="flex items-center gap-gutter-sm"><span class="font-label text-label-lg whitespace-nowrap">วันที่ต้องการใช้:</span>
+    <select data-bind="approvalsDate" data-rerender class="${input} min-w-[200px]">${opt('', `ทั้งหมด (${pend.length} ใบจอง)`, d)}${dates.map((x) => opt(x, `${thDate(x)} (${pend.filter((b) => b.needDate === x).length} ใบจอง)`, d)).join('')}</select></label>`;
+  return adminHead('อนุมัติใบจอง', 'เรียงตามเวลาจอง (เก่าสุดก่อน) · ยอดถูกกันไว้แล้วตอนจอง', filter) + adminMain(`${flashHtml()}
+    <section class="flex flex-col gap-gutter-md">${section('ยอดรวมความต้องการรออนุมัติ (ต่อรหัสตะกร้า)', d ? `ใช้ ${thDate(d)}` : 'แสดงทุกวันที่')}
+      ${demand.size ? `<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-gutter-md">${[...demand].map(([id, q]) => byId(db.baskets, id)).sort((a, b) => a.code.localeCompare(b.code)).map((k) => `<div class="${card} p-gutter-lg flex items-center justify-between gap-gutter-md"><div class="flex flex-col gap-gutter-xs min-w-0">${chip(k.code)}<span class="font-body text-body-sm text-light-on-surface-variant truncate">${esc(k.name)}</span></div><span class="font-headline text-headline-md text-light-primary shrink-0">${demand.get(k.id)} ใบ</span></div>`).join('')}</div>` : '<p class="font-body text-body-md text-light-on-surface-variant">ไม่มียอดรออนุมัติ</p>'}</section>
+    <section class="flex flex-col gap-gutter-md">${section('คิวใบจองรออนุมัติ', `${list.length} รายการ`)}
+      ${list.length ? list.map((b) => bookingCard(b, { admin: true })).join('') : empty('task_alt', 'ไม่มีใบจองรออนุมัติ', 'ใบจองใหม่จะแสดงที่นี่ เรียงตามเวลาจอง')}</section>
+    ${recent.length ? `<section class="flex flex-col gap-gutter-md">${section('ตัดสินใจล่าสุด', `${recent.length} รายการล่าสุด`)}<div class="${card} overflow-x-auto"><table class="w-full text-left">
+      <thead class="bg-light-surface-container-low"><tr class="font-label text-label-md text-light-on-surface-variant"><th class="${th}">เลขใบจอง</th><th class="${th}">แผนก</th><th class="${th}">ผล</th><th class="${th}">โดย / เวลา</th></tr></thead>
+      <tbody class="font-body text-body-md">${recent.map((b) => `<tr class="border-t border-light-outline-variant"><td class="${th} font-mono text-mono-sm whitespace-nowrap">${b.no}</td><td class="${th} whitespace-nowrap">${esc(byId(db.departments, b.departmentId).name)}</td><td class="${th}">${statusBadge(b.status)}${b.rejectReason ? ` <span class="font-body text-body-sm text-light-error">${esc(b.rejectReason)}</span>` : ''}</td><td class="${th} text-light-on-surface-variant whitespace-nowrap">${esc(byId(db.users, b.decidedBy)?.fullName)} · ${thShort(b.decidedAt)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}`);
+}
+
+function pAdminStock() {
+  const rows = balances(), sum = (k) => rows.reduce((a, r) => a + Math.max(0, r[k]), 0);
+  const spread = new Map();
+  for (const d of db.departments) for (const s of deptStock(d.id)) if (s.onHand > 0) spread.set(s.id, [spread.get(s.id), `${d.name} (${s.onHand})`].filter(Boolean).join(', '));
+  const wo = db.movements.filter((m) => m.type === 'adjust_out').sort((a, b) => b.createdAt - a.createdAt).slice(0, 10);
+  const tile = (l, v, c) => `<div class="${card} p-gutter-lg flex flex-col gap-gutter-xs"><span class="font-body text-body-sm text-light-on-surface-variant">${l}</span><span class="font-headline text-headline-md ${c}">${v} ใบ</span></div>`;
+  const actions = `<button type="button" data-act="writeoff-open" class="${btn.danger}">${icon('warning')}จ่ายออก (หาย/เสีย)</button><a href="#/admin/receive" class="${btn.outline}">${icon('move_to_inbox')}บันทึกรับเข้า</a><a href="#/admin/baskets" class="${btn.primary}">${icon('add')}เพิ่มรายการตะกร้า</a>`;
+  return adminHead('สต็อคคงเหลือของ Admin', 'คำนวณจากรายการเคลื่อนไหวจริง · ยอดว่างให้จอง = คงเหลือจริง − รออนุมัติ', actions) + adminMain(`${flashHtml()}
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-gutter-md">${tile('คงเหลือจริงคลังกลาง', sum('onHand'), 'text-light-primary')}${tile('ถูกจองรออนุมัติ', sum('reserved'), 'text-warning')}${tile('ว่างให้จอง', sum('available'), 'text-success')}${tile('อยู่ที่แผนกทั้งหมด', sum('atDepts'), 'text-light-primary')}</div>
+    <section class="flex flex-col gap-gutter-md">${section('ยอดคงเหลือแยกตามรหัสตะกร้า')}<div class="${card} overflow-x-auto"><table class="w-full text-left min-w-[760px]">
+      <thead class="bg-light-surface-container-low"><tr class="font-label text-label-md text-light-on-surface-variant"><th class="${th}">รหัส / ชื่อตะกร้า</th><th class="${th} text-right">คงเหลือจริง</th><th class="${th} text-right">รออนุมัติ</th><th class="${th} text-right">ว่างให้จอง</th><th class="${th} text-right">อยู่ที่แผนกรวม</th><th class="${th}">กระจายอยู่ที่แผนก</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr class="border-t border-light-outline-variant ${r.active ? '' : 'opacity-60'}"><td class="${th}"><span class="flex items-center gap-gutter-sm">${chip(r.code)}<span class="font-title text-title-sm">${esc(r.name)}</span>${r.active ? '' : '<span class="font-body text-body-sm text-light-on-surface-variant">(ปิดใช้งาน)</span>'}</span></td>
+        <td class="${th} text-right font-mono text-mono-md">${r.onHand}</td><td class="${th} text-right font-mono text-mono-md text-warning">${r.reserved}</td><td class="${th} text-right font-mono text-mono-md ${r.available > 0 ? 'text-success' : 'text-light-error'}">${r.available}</td><td class="${th} text-right font-mono text-mono-md text-light-primary">${r.atDepts}</td><td class="${th} font-body text-body-sm text-light-on-surface-variant">${esc(spread.get(r.id) ?? '—')}</td></tr>`).join('')}</tbody></table></div></section>
+    ${wo.length ? `<section class="flex flex-col gap-gutter-md">${section('ประวัติจ่ายออก (หาย/เสีย) ล่าสุด')}<ul class="${card} overflow-hidden">${wo.map((m) => `<li class="px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md border-b border-light-outline-variant last:border-b-0"><span class="flex items-center gap-gutter-sm min-w-0">${chip(byId(db.baskets, m.basketId).code)}<span class="font-body text-body-md truncate">${esc(m.note)}</span></span><span class="flex items-center gap-gutter-md shrink-0"><span class="font-body text-body-sm text-light-on-surface-variant hidden sm:inline">${esc(byId(db.users, m.by)?.fullName)} · ${thDateTime(m.createdAt)}</span><span class="font-mono text-mono-md text-light-error">−${m.qty} ใบ</span></span></li>`).join('')}</ul></section>` : ''}`);
+}
+
+function pReceive() {
+  ui.receive ??= { source: '', deptId: '', date: today(), rows: [{ basketId: '', qty: '' }], note: '' };
+  const s = ui.receive, baskets = db.baskets.filter((b) => b.active).sort((a, b) => a.code.localeCompare(b.code));
+  const valid = s.rows.filter((r) => r.basketId && Number(r.qty) > 0), total = valid.reduce((a, r) => a + Number(r.qty), 0);
+  const ready = s.source && (s.source !== 'dept_return' || s.deptId) && s.date && valid.length;
+  const hist = db.movements.filter((m) => m.type === 'receive').sort((a, b) => b.createdAt - a.createdAt || b.id - a.id).slice(0, 20);
+  const form = `<section class="${card} p-gutter-xl flex flex-col gap-gutter-lg"><h2 class="font-title text-title-lg">บันทึกรายการรับเข้า</h2>${flashHtml()}
+    ${field('แหล่งที่มา', true, `<select data-bind="receive.source" data-rerender class="${input}">${opt('', '— เลือกแหล่งที่มา —', s.source)}${Object.entries(SOURCE).map(([k, v]) => opt(k, v, s.source)).join('')}</select>`)}
+    ${s.source === 'dept_return' ? field('แผนกที่คืน', true, `<select data-bind="receive.deptId" data-rerender class="${input}">${opt('', '— เลือกแผนก —', s.deptId)}${db.departments.filter((d) => d.active).map((d) => opt(d.id, d.name, s.deptId)).join('')}</select><span class="font-body text-body-sm text-light-on-surface-variant">สต็อคของแผนกไม่ถูกตัดซ้ำ เพราะตัดไปแล้วตอนแผนกบันทึกจ่ายออก</span>`) : ''}
+    ${field('วันที่รับเข้า', true, `<input type="date" max="${today()}" value="${s.date}" data-bind="receive.date" class="${input}">`)}
+    <div class="flex flex-col gap-gutter-sm pt-gutter-md border-t border-light-outline-variant">
+      <div class="flex items-center justify-between"><span class="font-label text-label-lg">รายการตะกร้าที่รับเข้า <span class="text-light-error">*</span></span><button type="button" data-act="rcv-add" class="${btn.outline}">${icon('add', 'text-[18px]')}เพิ่มรายการ</button></div>
+      ${s.rows.map((r, i) => `<div class="flex items-center gap-gutter-sm p-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-low">
+        <select data-row="${i}" data-field="basketId" aria-label="รหัสตะกร้า" class="flex-1 min-w-0 min-h-[44px] pl-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-body-md">${opt('', '— รหัสตะกร้า —', r.basketId)}${baskets.map((b) => opt(b.id, `${b.code} ${b.name}`, r.basketId)).join('')}</select>
+        <input data-row="${i}" data-field="qty" type="number" min="1" inputmode="numeric" placeholder="จำนวน" aria-label="จำนวน" value="${esc(r.qty)}" class="w-24 shrink-0 min-h-[44px] px-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-lowest text-center font-mono text-mono-md">
+        <button type="button" data-act="rcv-del" data-i="${i}" aria-label="ลบรายการ" ${s.rows.length === 1 ? 'disabled' : ''} class="w-10 h-10 shrink-0 inline-flex items-center justify-center rounded text-light-on-surface-variant hover:bg-light-surface-container disabled:opacity-30">${icon('close')}</button></div>`).join('')}
+      <div class="flex items-center justify-between px-gutter-md py-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-low"><span class="font-body text-body-sm text-light-on-surface-variant">รวมรับเข้าครั้งนี้</span><span class="font-title text-title-sm text-light-primary">${valid.length} รายการ · ${total} ใบ</span></div></div>
+    ${field('หมายเหตุ (ถ้ามี)', false, `<input data-bind="receive.note" value="${esc(s.note)}" maxlength="500" placeholder="เช่น เลขที่ใบส่งของ" class="${input}">`)}
+    <button type="button" data-act="rcv-submit" class="${btn.primary} w-full" ${ready ? '' : 'disabled'}>${icon('move_to_inbox')}บันทึกรับเข้าสต็อค (${valid.length} รายการ)</button></section>`;
+  const table = `<section class="flex flex-col gap-gutter-md">${section('ประวัติรับเข้าล่าสุด')}<div class="${card} overflow-x-auto"><table class="w-full text-left">
+    <thead class="bg-light-surface-container-low"><tr class="font-label text-label-md text-light-on-surface-variant"><th class="${th}">วันที่</th><th class="${th}">รหัสตะกร้า</th><th class="${th}">แหล่งที่มา</th><th class="${th} text-right">จำนวน</th></tr></thead>
+    <tbody class="font-body text-body-md">${hist.map((m) => `<tr class="border-t border-light-outline-variant"><td class="${th} text-body-sm text-light-on-surface-variant whitespace-nowrap">${thDate(m.date)}</td><td class="${th}">${chip(byId(db.baskets, m.basketId).code)}</td><td class="${th}">${SOURCE[m.source]}${m.departmentId ? ` (${esc(byId(db.departments, m.departmentId).name)})` : ''}${m.note ? `<span class="block font-body text-body-sm text-light-on-surface-variant">${esc(m.note)}</span>` : ''}</td><td class="${th} text-right font-mono text-mono-md text-success whitespace-nowrap">+${m.qty} ใบ</td></tr>`).join('')}</tbody></table></div></section>`;
+  return adminHead('รับเข้าตะกร้า', 'บันทึกรับตะกร้าเข้าสต็อคกลาง (คืนจากแผนก / ตะกร้าใหม่ / ซ่อมเสร็จ) เพื่อเพิ่มยอดว่างให้จองทันที') +
+    adminMain(`<div class="grid grid-cols-1 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] gap-gutter-xl items-start">${form}${table}</div>`);
+}
+
+function pBaskets() {
+  const q = ui.bkSearch.toLowerCase(), st = ui.bkStatus, bals = balances();
+  const rows = bals.filter((r) => (st === 'all' || (st === 'active') === r.active) && (!q || r.code.toLowerCase().includes(q) || r.name.includes(ui.bkSearch)));
+  const has = (id) => db.movements.some((m) => m.basketId === id);
+  return adminHead('จัดการรายการตะกร้า', 'เพิ่มรหัสและชื่อตะกร้าใหม่ แก้ไขชื่อ หรือปิดการใช้งานรหัสที่เลิกใช้ (รหัสห้ามซ้ำ)') + adminMain(`${flashHtml()}
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md">
+      <div class="relative w-full sm:max-w-sm"><span class="absolute left-gutter-md top-1/2 -translate-y-1/2 text-light-on-surface-variant">${icon('search')}</span><input data-bind="bkSearch" data-rerender-input value="${esc(ui.bkSearch)}" placeholder="ค้นหารหัสหรือชื่อตะกร้า…" class="${input} pl-11"></div>
+      <div class="flex items-center gap-gutter-sm"><label class="flex items-center gap-gutter-sm"><span class="font-label text-label-lg whitespace-nowrap">สถานะ:</span><select data-bind="bkStatus" data-rerender class="${input}">${opt('all', 'ทั้งหมด', st)}${opt('active', 'ใช้งาน', st)}${opt('inactive', 'ปิดใช้งาน', st)}</select></label>
+        <button type="button" data-act="basket-new" class="${btn.primary} shrink-0">${icon('add')}เพิ่มรหัสตะกร้าใหม่</button></div></div>
+    <div class="${card} overflow-x-auto"><table class="w-full text-left min-w-[720px]">
+      <thead class="bg-light-surface-container-low"><tr class="font-label text-label-md text-light-on-surface-variant"><th class="${th}">รหัสตะกร้า</th><th class="${th}">ชื่อตะกร้า</th><th class="${th} text-right">คงเหลือคลังกลาง</th><th class="${th}">ประวัติเคลื่อนไหว</th><th class="${th}">สถานะ</th><th class="${th} text-right">จัดการ</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr class="border-t border-light-outline-variant"><td class="${th}">${chip(r.code)}</td><td class="${th} font-title text-title-sm">${esc(r.name)}</td><td class="${th} text-right font-mono text-mono-md">${r.onHand} ใบ</td><td class="${th} font-body text-body-sm text-light-on-surface-variant">${has(r.id) ? 'มีประวัติเคลื่อนไหว' : 'ยังไม่มี'}</td><td class="${th}">${r.active ? badge('success', 'ใช้งาน') : badge('neutral', 'ปิดใช้งาน')}</td>
+        <td class="${th}"><span class="flex justify-end gap-gutter-xs"><button type="button" data-act="basket-rename" data-id="${r.id}" class="${btn.small}">แก้ไขชื่อ</button><button type="button" data-act="basket-toggle" data-id="${r.id}" class="${btn.small}">${r.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}</button></span></td></tr>`).join('') || `<tr><td colspan="6" class="${th} text-light-on-surface-variant">ไม่พบรายการ</td></tr>`}</tbody></table></div>
+    ${banner('info', '', 'รหัสตะกร้าไม่สามารถลบออกจากระบบได้ ให้ใช้การ "ปิดใช้งาน" เพื่อซ่อนจากหน้าจองของแผนกแทน ประวัติรับ–จ่ายเดิมยังอยู่ครบ', false)}`);
+}
+
+function pUsers(u) {
+  const tab = ui.usersTab;
+  const tabs = [['users', `บัญชีผู้ใช้งาน (${db.users.length})`], ['departments', `รายชื่อแผนก (${db.departments.length})`], ['recipients', `ผู้รับปลายทาง (${db.recipients.length})`]]
+    .map(([k, l]) => `<button type="button" data-act="users-tab" data-v="${k}" class="min-h-[40px] px-gutter-lg inline-flex items-center rounded-sm font-label text-label-lg ${tab === k ? 'bg-light-surface-container-lowest text-light-primary border border-light-outline-variant' : 'text-light-on-surface-variant hover:text-light-on-surface'}">${l}</button>`).join('');
+  let body;
+  if (tab === 'users') {
+    const f = ui.userFilter, list = db.users.filter((x) => !f || (f === 'admin' ? x.role === 'admin' : String(x.departmentId) === f));
+    body = `<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md"><label class="flex items-center gap-gutter-sm"><span class="font-label text-label-lg whitespace-nowrap">กรองตามแผนก:</span><select data-bind="userFilter" data-rerender class="${input}">${opt('', 'ทุกแผนก', f)}${db.departments.map((d) => opt(d.id, d.name, f)).join('')}${opt('admin', 'Admin คลังกลาง', f)}</select></label>
+      <button type="button" data-act="user-new" class="${btn.primary}">${icon('person_add')}เพิ่มบัญชีผู้ใช้</button></div>
+      <div class="${card} overflow-x-auto"><table class="w-full text-left min-w-[820px]"><thead class="bg-light-surface-container-low"><tr class="font-label text-label-md text-light-on-surface-variant"><th class="${th}">ชื่อ–นามสกุล</th><th class="${th}">อีเมล / รหัสพนักงาน</th><th class="${th}">แผนกที่สังกัด</th><th class="${th}">สิทธิ์การใช้งาน</th><th class="${th}">สถานะ</th><th class="${th} text-right">จัดการ</th></tr></thead>
+      <tbody>${list.map((x) => `<tr class="border-t border-light-outline-variant"><td class="${th} font-title text-title-sm">${esc(x.fullName)}</td><td class="${th}"><span class="block font-body text-body-md">${esc(x.email)}</span>${x.empCode ? `<span class="block font-mono text-mono-sm text-light-on-surface-variant">${esc(x.empCode)}</span>` : ''}</td>
+        <td class="${th} font-body text-body-md">${x.departmentId ? esc(byId(db.departments, x.departmentId).name) : 'แผนกบริหารตะกร้า'}</td><td class="${th}">${x.role === 'admin' ? badge('neutral', 'Admin คลังกลาง') : badge('info', 'แผนกผู้ใช้ตะกร้า')}</td><td class="${th}">${x.active ? badge('success', 'ใช้งาน') : badge('neutral', 'ปิดใช้งาน')}</td>
+        <td class="${th}"><span class="flex justify-end gap-gutter-xs"><button type="button" data-act="user-pw" data-id="${x.id}" class="${btn.small}">ตั้งรหัสผ่านใหม่</button><button type="button" data-act="user-toggle" data-id="${x.id}" class="${btn.small}" ${x.id === u.id ? 'disabled' : ''}>${x.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}</button></span></td></tr>`).join('')}</tbody></table></div>`;
+  } else {
+    const list = tab === 'departments' ? 'departments' : 'recipients', word = tab === 'departments' ? 'แผนก' : 'ผู้รับปลายทาง';
+    body = `<form data-form="named" data-list="${list}" data-word="${word}" class="flex flex-col sm:flex-row gap-gutter-sm max-w-xl"><input name="name" maxlength="100" placeholder="${tab === 'departments' ? 'ชื่อแผนกใหม่ เช่น เชื่อม 3/2' : 'ชื่อผู้รับ เช่น สายงานพ่นสี 3'}" class="${input}"><button class="${btn.primary} shrink-0">${icon('add')}เพิ่ม${word}</button></form>
+      <div class="${card} overflow-x-auto max-w-3xl"><table class="w-full text-left"><thead class="bg-light-surface-container-low"><tr class="font-label text-label-md text-light-on-surface-variant"><th class="${th}">ชื่อ${word}</th>${tab === 'departments' ? `<th class="${th}">บัญชีผู้ใช้</th>` : ''}<th class="${th}">สถานะ</th><th class="${th} text-right">จัดการ</th></tr></thead>
+      <tbody>${db[list].map((r) => `<tr class="border-t border-light-outline-variant"><td class="${th} font-title text-title-sm">${esc(r.name)}</td>${tab === 'departments' ? `<td class="${th}">${db.users.filter((x) => x.departmentId === r.id).length} บัญชี</td>` : ''}<td class="${th}">${r.active ? badge('success', 'ใช้งาน') : badge('neutral', 'ปิดใช้งาน')}</td><td class="${th} text-right"><button type="button" data-act="named-toggle" data-list="${list}" data-id="${r.id}" class="${btn.small}">${r.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}</button></td></tr>`).join('')}</tbody></table></div>
+      ${tab === 'departments' ? banner('info', '', 'ปิดใช้งานแผนกแล้ว ผู้ใช้ของแผนกนั้นจะเข้าสู่ระบบไม่ได้ ส่วนประวัติและสต็อคเดิมยังอยู่ครบ', false) : ''}`;
+  }
+  return adminHead('จัดการแผนกและผู้ใช้งาน', 'เพิ่มรายชื่อแผนก ผูกบัญชีผู้ใช้งาน และรายชื่อผู้รับปลายทางที่แผนกใช้ตอนจ่ายตะกร้า') +
+    adminMain(`${flashHtml()}<nav class="inline-flex flex-wrap gap-gutter-xs p-gutter-xs rounded bg-light-surface-container-low border border-light-outline-variant w-fit">${tabs}</nav>${body}`);
+}
+
+// ---------------------------------------------------------------- login
+function pLogin() {
+  return `<main class="min-h-screen flex flex-col items-center justify-center px-page-margin py-section">
+    <div class="w-full max-w-sm flex flex-col gap-gutter-xl">
+      <div class="flex flex-col items-center text-center gap-gutter-md">
+        <div class="w-12 h-12 rounded-md bg-light-primary text-light-on-primary flex items-center justify-center">${icon('inventory_2', 'text-[26px]')}</div>
+        <h1 class="font-headline text-headline-lg-mobile">ระบบบริหารตะกร้า</h1>
+        <p class="font-body text-body-md text-light-on-surface-variant">เข้าสู่ระบบด้วยอีเมลบริษัท ระบบจะพาไปยังหน้าของแผนกหรือ Admin อัตโนมัติ</p></div>
+      <form data-form="login" class="${card} p-gutter-xl flex flex-col gap-gutter-lg">
+        ${ui.flash && !ui.flash.ok ? banner('error', '', ui.flash.text, false) : ''}
+        ${field('อีเมลบริษัท', true, `<input name="email" type="email" required autocomplete="username" autocapitalize="none" placeholder="เช่น weld21@factory.co.th" class="${input}">`)}
+        ${field('รหัสผ่าน', true, `<input name="password" type="password" required autocomplete="current-password" class="${input}">`)}
+        <button class="${btn.primary} w-full">${icon('login')}เข้าสู่ระบบ</button>
+      </form>
+      <p class="font-body text-body-sm text-light-on-surface-variant text-center">บัญชีฝั่งแผนกจะเห็นเฉพาะข้อมูลแผนกตนเอง · บัญชี Admin เห็นข้อมูลทุกแผนก · ลืมรหัสผ่านให้ติดต่อ Admin</p>
+    </div></main>`;
+}
+
+// ---------------------------------------------------------------- modals
+function openModal(fn) { ui.modal = fn; render(); setTimeout(() => document.querySelector('[role=dialog] input, [role=dialog] textarea, [role=dialog] select')?.focus(), 0); }
+const modalErr = () => '<div id="m-error"></div>';
+function rejectModal(id) {
+  const b = byId(db.bookings, id);
+  ui.modalError = null;
+  openModal(() => modal('ปฏิเสธใบจอง', `${modalErr()}<p class="font-body text-body-md text-light-on-surface-variant">ใบจอง <span class="font-mono">${b.no}</span> · ${esc(byId(db.departments, b.departmentId).name)}</p>
+    ${field('เหตุผลในการปฏิเสธ', true, `<textarea id="m-reason" rows="3" maxlength="500" placeholder="เช่น ตะกร้าอยู่ระหว่างซ่อมบำรุง" class="${input}"></textarea>`)}
+    <p class="font-body text-body-sm text-light-on-surface-variant">เมื่อปฏิเสธ ยอดที่กันไว้จะคืนกลับเป็นยอดว่างให้จองทันที</p>`,
+    `<button type="button" data-act="modal-close" class="${btn.outline}">ยกเลิก</button><button type="button" data-act="reject-confirm" data-id="${id}" class="${btn.dangerSolid}">ยืนยันปฏิเสธ</button>`));
+}
+function writeOffModal() {
+  ui.modalError = null;
+  const rows = balances().filter((b) => b.active);
+  openModal(() => modal('จ่ายออกจากคลังกลาง (หาย/เสีย)', `${modalErr()}
+    ${field('รหัสตะกร้า', true, `<select id="m-basket" class="${input}">${opt('', '— เลือกรหัสตะกร้า —', '')}${rows.map((b) => opt(b.id, `${b.code} ${b.name} (ว่าง ${Math.max(0, b.available)})`, '')).join('')}</select>`)}
+    ${field('จำนวน (ใบ)', true, `<input id="m-qty" type="number" min="1" inputmode="numeric" class="${input}">`)}
+    ${field('สาเหตุ', true, `<input id="m-note" maxlength="500" placeholder="เช่น ตะกร้าแตก 3 ใบ จากการตรวจนับ" class="${input}">`)}
+    <p class="font-body text-body-sm text-light-on-surface-variant">ตัดได้เฉพาะยอดว่างให้จอง (ตะกร้าที่ถูกจองรออนุมัติตัดไม่ได้) รายการแก้ไขย้อนหลังไม่ได้ หากบันทึกผิด ให้บันทึกรับเข้าแหล่งที่มา "อื่นๆ" เพื่อปรับคืน</p>`,
+    `<button type="button" data-act="modal-close" class="${btn.outline}">ยกเลิก</button><button type="button" data-act="writeoff-confirm" class="${btn.dangerSolid}">บันทึกจ่ายออก</button>`));
+}
+function basketModal(id) {
+  ui.modalError = null;
+  const b = id ? byId(db.baskets, id) : null;
+  openModal(() => modal(b ? 'แก้ไขชื่อตะกร้า' : 'เพิ่มรหัสตะกร้าใหม่', `${modalErr()}
+    ${b ? `<p class="font-body text-body-md">รหัส ${chip(b.code)} (แก้ไขรหัสไม่ได้)</p>` : field('รหัสตะกร้า', true, `<input id="m-code" maxlength="30" placeholder="เช่น B-05" class="${input} font-mono uppercase">`)}
+    ${field('ชื่อตะกร้า', true, `<input id="m-name" maxlength="200" value="${esc(b?.name ?? '')}" placeholder="เช่น ตะกร้าเหล็กมาตรฐาน (ใหญ่)" class="${input}">`)}
+    ${b ? '' : '<p class="font-body text-body-sm text-light-on-surface-variant">ตะกร้าใหม่เริ่มที่ 0 ใบ บันทึกจำนวนจริงที่หน้า "รับเข้าตะกร้า" (แหล่งที่มา: ตะกร้าใหม่)</p>'}`,
+    `<button type="button" data-act="modal-close" class="${btn.outline}">ยกเลิก</button><button type="button" data-act="basket-save" data-id="${id ?? ''}" class="${btn.primary}">บันทึก</button>`));
+}
+function userModal() {
+  ui.modalError = null;
+  openModal(() => modal('เพิ่มบัญชีผู้ใช้', `${modalErr()}
+    ${field('ชื่อ–นามสกุล', true, `<input id="m-fn" class="${input}">`)}${field('อีเมลบริษัท', true, `<input id="m-em" type="email" autocapitalize="none" class="${input}">`)}
+    ${field('รหัสพนักงาน', false, `<input id="m-ec" placeholder="เช่น EMP-1042" class="${input} font-mono">`)}
+    ${field('สิทธิ์การใช้งาน', true, `<select id="m-role" class="${input}">${opt('dept', 'แผนกผู้ใช้ตะกร้า', 'dept')}${opt('admin', 'Admin คลังกลาง', '')}</select>`)}
+    ${field('แผนกที่สังกัด (สำหรับบัญชีแผนก)', false, `<select id="m-dept" class="${input}">${opt('', '— เลือกแผนก —', '')}${db.departments.filter((d) => d.active).map((d) => opt(d.id, d.name, '')).join('')}</select>`)}
+    ${field('รหัสผ่านเริ่มต้น (อย่างน้อย 8 ตัวอักษร)', true, `<input id="m-pw" type="text" autocomplete="new-password" class="${input}">`)}`,
+    `<button type="button" data-act="modal-close" class="${btn.outline}">ยกเลิก</button><button type="button" data-act="user-save" class="${btn.primary}">บันทึกบัญชี</button>`));
+}
+function pwModal(id) {
+  ui.modalError = null;
+  const x = byId(db.users, id);
+  openModal(() => modal('ตั้งรหัสผ่านใหม่', `${modalErr()}<p class="font-body text-body-md">บัญชี ${esc(x.fullName)} (${esc(x.email)})</p>${field('รหัสผ่านใหม่ (อย่างน้อย 8 ตัวอักษร)', true, `<input id="m-pw" type="text" class="${input}">`)}`,
+    `<button type="button" data-act="modal-close" class="${btn.outline}">ยกเลิก</button><button type="button" data-act="pw-save" data-id="${id}" class="${btn.primary}">บันทึกรหัสผ่าน</button>`));
+}
+/** keep the modal open and show the error, or close it and flash success */
+function modalResult(r, okText) {
+  if (!r.ok) { showModalError(r.error); return; }
+  ui.modal = null; ui.modalError = null; ui.flash = { ok: true, text: okText }; render();
+}
+/** show an error inside the open dialog without rebuilding it (keeps what was typed) */
+function showModalError(msg) { const box = document.getElementById('m-error'); if (box) box.innerHTML = banner('error', '', msg, false); }
+const val = (id) => document.getElementById(id)?.value ?? '';
+// ---------------------------------------------------------------- events
+function setPath(path, v) { const k = path.split('.'); let o = ui; while (k.length > 1) o = o[k.shift()]; o[k[0]] = v; }
+const flash = (ok, text, title) => { ui.flash = { ok, text, title }; };
+const linesFrom = (qty) => Object.entries(qty).filter(([, q]) => q > 0).map(([k, q]) => ({ basketId: Number(k), qty: q }));
+let busy = false;
+
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  const act = el.dataset.act, rawId = el.dataset.id, id = Number(rawId);
+  if (act === 'modal-backdrop' && e.target !== el) return;
+  if (busy && !['flash-close', 'modal-close', 'modal-backdrop'].includes(act)) return;
+  busy = true;
+  try {
+    switch (act) {
+      case 'flash-close': ui.flash = null; return render();
+      case 'modal-close': case 'modal-backdrop': ui.modal = null; return render();
+      case 'logout': await sb.auth.signOut(); db = null; return go('/login');
+      case 'refresh': await run(() => Promise.resolve({})); return render();
+      case 'step': {
+        const scope = el.dataset.scope, max = Number(el.dataset.max), bag = ui[scope].qty, cur = Math.min(bag[id] ?? 0, max);
+        bag[id] = Math.max(0, Math.min(max, cur + Number(el.dataset.d))); return render();
+      }
+      case 'book-review':
+        if (!ui.book.needDate) { ui.book.dateErr = true; render(); return window.scrollTo({ top: 0, behavior: 'smooth' }); }
+        ui.flash = null; ui.book.step = 'confirm'; render(); return window.scrollTo(0, 0);
+      case 'book-back': ui.book.step = 'select'; ui.flash = null; return render();
+      case 'book-submit': {
+        const s = ui.book;
+        const r = await run(() => api.createBooking({ needDate: s.needDate, note: s.note, lines: linesFrom(s.qty) }));
+        if (!r.ok) { await refresh(); flash(false, `${r.error} — ยอดว่างอัปเดตแล้ว กรุณาแก้ไขรายการ`, 'ส่งใบจองไม่สำเร็จ'); return render(); }
+        flash(true, `เลขใบจอง ${r.data.booking_no} · สถานะ รออนุมัติ · ใช้ ${thDate(s.needDate)}`, 'ส่งใบจองสำเร็จ');
+        ui.book = { step: 'select', needDate: '', qty: {}, note: '', dateErr: false }; render(); return window.scrollTo(0, 0);
+      }
+      case 'bk-filter': ui.bookingsFilter = el.dataset.v; return render();
+      case 'confirm-ask': ui.confirm = id; return render();
+      case 'confirm-no': ui.confirm = null; return render();
+      case 'cancel-booking': {
+        ui.confirm = null;
+        const r = await run(() => api.cancelBooking(id));
+        flash(r.ok, r.ok ? 'ยกเลิกใบจองแล้ว ยอดที่กันไว้คืนเป็นยอดว่างให้จอง' : r.error); return render();
+      }
+      case 'issue-submit': {
+        const s = ui.issue; s.touched = true;
+        if (!s.recipientId) { render(); return window.scrollTo({ top: 0, behavior: 'smooth' }); }
+        const ls = linesFrom(s.qty), total = ls.reduce((a, l) => a + l.qty, 0), rn = byId(db.recipients, s.recipientId)?.name;
+        const r = await run(() => api.deptIssue({ recipientId: s.recipientId, date: s.date, note: s.note, lines: ls }));
+        if (r.ok) { flash(true, `จ่ายให้ ${rn} รวม ${total} ใบ (${ls.length} รายการ) สต็อคแผนกถูกตัดแล้ว`, 'บันทึกจ่ายสำเร็จ'); ui.issue = { ...s, qty: {}, note: '', touched: false }; }
+        else flash(false, r.error);
+        render(); return window.scrollTo(0, 0);
+      }
+      case 'approve': {
+        const no = byId(db.bookings, id)?.no;
+        const r = await run(() => api.approve(id));
+        flash(r.ok, r.ok ? `อนุมัติ ${no} แล้ว ตะกร้าย้ายเข้าสต็อคแผนก` : r.error); return render();
+      }
+      case 'reject-open': return rejectModal(id);
+      case 'reject-confirm': {
+        const no = byId(db.bookings, id)?.no;
+        return modalResult(await run(() => api.reject(id, val('m-reason'))), `ปฏิเสธ ${no} แล้ว ยอดคืนเป็นยอดว่างให้จอง`);
+      }
+      case 'writeoff-open': return writeOffModal();
+      case 'writeoff-confirm': {
+        const b = Number(val('m-basket')), q = Number(val('m-qty')), n = val('m-note');
+        if (!b) return showModalError('กรุณาเลือกรหัสตะกร้า');
+        if (!Number.isInteger(q) || q <= 0) return showModalError('จำนวนต้องเป็นจำนวนเต็มมากกว่า 0');
+        return modalResult(await run(() => api.adjustOut({ basketId: b, qty: q, note: n })), `บันทึกจ่ายออก ${q} ใบ แล้ว`);
+      }
+      case 'rcv-add': ui.receive.rows.push({ basketId: '', qty: '' }); return render();
+      case 'rcv-del': ui.receive.rows.splice(Number(el.dataset.i), 1); return render();
+      case 'rcv-submit': {
+        const s = ui.receive, ls = s.rows.filter((x) => x.basketId && Number(x.qty) > 0).map((x) => ({ basketId: Number(x.basketId), qty: Number(x.qty) }));
+        const total = ls.reduce((a, l) => a + l.qty, 0);
+        const r = await run(() => api.receive({ source: s.source, departmentId: s.deptId, date: s.date, note: s.note, lines: ls }));
+        if (r.ok) { flash(true, `รับเข้า ${ls.length} รายการ รวม ${total} ใบ ยอดว่างให้จองเพิ่มแล้ว`); s.rows = [{ basketId: '', qty: '' }]; s.note = ''; }
+        else flash(false, r.error);
+        return render();
+      }
+      case 'basket-new': return basketModal(null);
+      case 'basket-rename': return basketModal(id);
+      case 'basket-save': {
+        const bid = Number(el.dataset.id) || null, name = val('m-name'), code = val('m-code');
+        return modalResult(await run(() => api.saveBasket(bid, code, name)), bid ? 'แก้ไขชื่อเรียบร้อย' : `เพิ่ม ${code.trim().toUpperCase()} เรียบร้อย`);
+      }
+      case 'basket-toggle': {
+        const b = byId(db.baskets, id);
+        const r = await run(() => api.setActive('baskets', id, !b.active));
+        flash(r.ok, r.ok ? `${b.code} ${b.active ? 'ปิดใช้งานแล้ว (ซ่อนจากหน้าจองของแผนก)' : 'เปิดใช้งานแล้ว'}` : r.error); return render();
+      }
+      case 'users-tab': ui.usersTab = el.dataset.v; ui.flash = null; return render();
+      case 'user-new': return userModal();
+      case 'user-save': {
+        const f = { action: 'create', full_name: val('m-fn'), email: val('m-em'), emp_code: val('m-ec'), role: val('m-role'), department_id: val('m-dept'), password: val('m-pw') };
+        return modalResult(await run(() => api.adminUsers(f)), `เพิ่มบัญชี ${f.full_name} เรียบร้อย`);
+      }
+      case 'user-pw': return pwModal(rawId);
+      case 'pw-save': {
+        const name = byId(db.users, rawId)?.fullName;
+        return modalResult(await run(() => api.adminUsers({ action: 'set_password', user_id: rawId, password: val('m-pw') })), `ตั้งรหัสผ่านใหม่ให้ ${name} แล้ว`);
+      }
+      case 'user-toggle': {
+        const x = byId(db.users, rawId);
+        const r = await run(() => api.setUserActive(rawId, !x.active));
+        flash(r.ok, r.ok ? `${x.fullName} ${x.active ? 'ปิดใช้งานแล้ว' : 'เปิดใช้งานแล้ว'}` : r.error); return render();
+      }
+      case 'named-toggle': {
+        const list = el.dataset.list, x = byId(db[list], id);
+        const r = await run(() => api.setActive(list, id, !x.active));
+        flash(r.ok, r.ok ? `${x.name} ${x.active ? 'ปิดใช้งานแล้ว' : 'เปิดใช้งานแล้ว'}` : r.error); return render();
+      }
+    }
+  } finally { busy = false; }
+});
+
+document.addEventListener('submit', async (e) => {
+  const f = e.target; e.preventDefault();
+  if (busy) return;
+  busy = true;
+  try {
+    if (f.dataset.form === 'login') {
+      setBusy(true);
+      const { error } = await sb.auth.signInWithPassword({ email: f.email.value.trim().toLowerCase(), password: f.password.value });
+      if (error) { setBusy(false); flash(false, /invalid/i.test(error.message) ? 'อีเมลหรือรหัสผ่านไม่ถูกต้อง' : error.message); return render(); }
+      await refresh(); setBusy(false);
+      if (!me()) { await sb.auth.signOut(); db = null; flash(false, 'บัญชีนี้ยังไม่ได้รับสิทธิ์ใช้งาน หรือถูกปิดใช้งาน กรุณาติดต่อ Admin'); return render(); }
+      ui.flash = null; return go(me().role === 'admin' ? '/admin/approvals' : '/dept/book');
+    }
+    if (f.dataset.form === 'named') {
+      const name = f.name.value, list = f.dataset.list, word = f.dataset.word;
+      const r = await run(() => api.addNamed(list, name));
+      flash(r.ok, r.ok ? `เพิ่ม${word} ${name.trim()} เรียบร้อย` : r.error); render();
+    }
+  } finally { busy = false; }
+});
+
+// text inputs: keep typing smooth (no re-render) unless the field asks for one
+document.addEventListener('input', (e) => {
+  const t = e.target;
+  if (t.dataset.bind) {
+    setPath(t.dataset.bind, t.value);
+    if (t.dataset.rerenderInput !== undefined) { const pos = t.selectionStart; render(); const n = document.querySelector(`[data-bind="${t.dataset.bind}"]`); n?.focus(); n?.setSelectionRange(pos, pos); }
+  }
+  if (t.dataset.row !== undefined) ui.receive.rows[Number(t.dataset.row)][t.dataset.field] = t.value;
+});
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.dataset.qty) { const n = parseInt(t.value, 10); ui[t.dataset.qty].qty[t.dataset.id] = Number.isNaN(n) || n < 0 ? 0 : n; return render(); }
+  if (t.dataset.bind) { setPath(t.dataset.bind, t.value); if (t.dataset.bind === 'book.needDate') ui.book.dateErr = false; if (t.dataset.rerender !== undefined) render(); }
+  if (t.dataset.row !== undefined) render();
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ui.modal) { ui.modal = null; render(); } });
+
+// coming back to the tab pulls the latest figures (another department may have booked meanwhile)
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && db?.me && !ui.modal && !busy) { await refresh(); render(); }
+});
+sb.auth.onAuthStateChange((event) => { if (event === 'SIGNED_OUT') { db = null; render(); } });
+
+(async () => {
+  try { await refresh(); } catch (e) { console.error(e); flash(false, 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาลองใหม่'); }
+  ui.loading = false;
+  render();
+})();
+
+</script>
+</body>
+</html>
